@@ -20,6 +20,10 @@ pub mod rel_type {
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes";
     pub const ENDNOTES: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes";
+    pub const HEADER: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header";
+    pub const FOOTER: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

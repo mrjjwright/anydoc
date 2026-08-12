@@ -1,0 +1,2501 @@
+//! Lossless XLSX cell editing through reader-produced source locators.
+
+use crate::error::ConvertError;
+use crate::model::{SourceLocator, SourceNodeKind, SpreadsheetSheetVisibility};
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer};
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+
+/// Mutations supported by the XLSX writer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum XlsxCellEdit {
+    /// Set a scalar cell value.
+    SetValue(XlsxValue),
+    /// Set a formula and remove its stale cached result.
+    SetFormula(String),
+    /// Clear value and formula while retaining cell style and address.
+    Clear,
+}
+
+/// Scalar values accepted by [`XlsxCellEdit::SetValue`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum XlsxValue {
+    /// String value.
+    String(String),
+    /// Numeric value written without locale formatting.
+    Number(f64),
+    /// Boolean value.
+    Boolean(bool),
+    /// Inline rich text with optional font colour on each run.
+    RichText(Vec<XlsxRichTextRun>),
+}
+
+/// One inline rich-text run in an XLSX cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxRichTextRun {
+    /// Run text.
+    pub text: String,
+    /// Optional 8-digit ARGB font colour.
+    pub font_color: Option<String>,
+}
+
+/// One cell in a newly built workbook.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct XlsxBuildCell {
+    /// Scalar value. Omit for a blank cell.
+    pub value: Option<XlsxValue>,
+    /// Formula without the leading equals sign.
+    pub formula: Option<String>,
+    /// Zero-based style index from the workbook style list.
+    pub style: Option<u32>,
+}
+
+/// Reusable cell style for generated report workbooks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct XlsxBuildStyle {
+    /// Use a bold font.
+    pub bold: bool,
+    /// ARGB font colour.
+    pub font_color: Option<String>,
+    /// ARGB solid fill colour.
+    pub fill_color: Option<String>,
+    /// Wrap cell text.
+    pub wrap_text: bool,
+    /// OOXML horizontal alignment name.
+    pub horizontal_alignment: Option<String>,
+    /// OOXML vertical alignment name.
+    pub vertical_alignment: Option<String>,
+    /// Excel number-format code reserved for future style expansion.
+    pub number_format: Option<String>,
+}
+
+/// One worksheet in a newly built workbook.
+#[derive(Debug, Clone, PartialEq)]
+pub struct XlsxBuildSheet {
+    /// Excel sheet name.
+    pub name: String,
+    /// Rectangular or ragged rows in source order.
+    pub rows: Vec<Vec<XlsxBuildCell>>,
+    /// Column widths in worksheet order.
+    pub column_widths: Vec<f64>,
+    /// Row heights in worksheet order.
+    pub row_heights: Vec<f64>,
+    /// Optional auto-filter range.
+    pub auto_filter: Option<String>,
+    /// Visible, hidden or very hidden.
+    pub visibility: SpreadsheetSheetVisibility,
+    /// Apply basic worksheet protection.
+    pub protected: bool,
+    /// Freeze this many leading rows.
+    pub frozen_rows: u32,
+}
+
+impl Default for XlsxBuildSheet {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            rows: Vec::new(),
+            column_widths: Vec::new(),
+            row_heights: Vec::new(),
+            auto_filter: None,
+            visibility: SpreadsheetSheetVisibility::Visible,
+            protected: false,
+            frozen_rows: 0,
+        }
+    }
+}
+
+/// Complete, bounded report-workbook input.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct XlsxBuildWorkbook {
+    /// Ordered worksheets.
+    pub sheets: Vec<XlsxBuildSheet>,
+    /// Styles addressed by cells.
+    pub styles: Vec<XlsxBuildStyle>,
+}
+
+/// Build a new XLSX report workbook from typed sheets, cells and styles.
+pub fn xlsx_build(spec: &XlsxBuildWorkbook) -> Result<Vec<u8>, ConvertError> {
+    if spec.sheets.is_empty() {
+        return Err(ConvertError::malformed("XLSX workbook requires at least one sheet"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for sheet in &spec.sheets {
+        validate_sheet_name(&sheet.name)?;
+        if !names.insert(sheet.name.to_lowercase()) {
+            return Err(ConvertError::malformed("XLSX sheet names must be unique"));
+        }
+        for row in &sheet.rows {
+            for cell in row {
+                if cell.formula.is_some() && cell.value.is_some() {
+                    return Err(ConvertError::malformed(
+                        "generated XLSX cell cannot contain both a value and a formula",
+                    ));
+                }
+                if cell.style.is_some_and(|index| index as usize >= spec.styles.len()) {
+                    return Err(ConvertError::malformed(
+                        "generated XLSX cell style is out of range",
+                    ));
+                }
+            }
+        }
+    }
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut part = |name: &str, body: String| -> Result<(), ConvertError> {
+        output.start_file(name, options).map_err(zip_error)?;
+        output.write_all(body.as_bytes())?;
+        Ok(())
+    };
+    part("[Content_Types].xml", build_content_types(spec.sheets.len()))?;
+    part("_rels/.rels", build_root_rels())?;
+    part("xl/workbook.xml", build_workbook(spec))?;
+    part("xl/_rels/workbook.xml.rels", build_workbook_rels(spec.sheets.len()))?;
+    part("xl/styles.xml", build_styles(&spec.styles))?;
+    for (index, sheet) in spec.sheets.iter().enumerate() {
+        part(&format!("xl/worksheets/sheet{}.xml", index + 1), build_sheet(sheet)?)?;
+    }
+    Ok(output.finish().map_err(zip_error)?.into_inner())
+}
+
+/// Rename a reader-produced worksheet in an existing workbook.
+pub fn xlsx_rename_sheet(
+    bytes: &[u8],
+    sheet: &SourceLocator,
+    new_name: &str,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    validate_sheet_name(new_name)?;
+    if sheet.format != "xlsx" || sheet.kind != SourceNodeKind::Sheet {
+        return Err(ConvertError::Unsupported(
+            "sheet rename requires an XLSX sheet locator".into(),
+        ));
+    }
+    let old_name = sheet
+        .native_name
+        .as_deref()
+        .ok_or_else(|| ConvertError::malformed("sheet locator has no name"))?;
+    let original = archive_parts(bytes)?;
+    let workbook = original
+        .get("xl/workbook.xml")
+        .ok_or_else(|| ConvertError::MissingPart { part: "xl/workbook.xml".into() })?;
+    let changed = rewrite_sheet_name(workbook, old_name, new_name)?;
+    write_changed_part(bytes, &original, "xl/workbook.xml", &changed, "addressed sheet rename")
+}
+
+/// Apply the fill and wrapping style used by Glinda's existing template writers.
+pub fn xlsx_style_cell_at(
+    bytes: &[u8],
+    sheet: &SourceLocator,
+    address: &str,
+    fill_color: Option<&str>,
+    wrap_text: bool,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    let parsed = crate::formats::parse_with_source(bytes, crate::Format::Excel)?;
+    let exists = parsed.source.nodes.iter().any(|node| {
+        node.locator.kind == SourceNodeKind::Cell
+            && node.locator.part == sheet.part
+            && node.locator.native_id.as_deref() == Some(address)
+    });
+    let with_cell = if exists {
+        bytes.to_vec()
+    } else {
+        xlsx_edit_cell_at(bytes, sheet, address, XlsxCellEdit::Clear)?.0
+    };
+    let original = archive_parts(bytes)?;
+    let parts = archive_parts(&with_cell)?;
+    let styles = parts
+        .get("xl/styles.xml")
+        .ok_or_else(|| ConvertError::MissingPart { part: "xl/styles.xml".into() })?;
+    let (changed_styles, style_index) = append_cell_style(styles, fill_color, wrap_text)?;
+    let with_styles = rewrite_archive(&with_cell, "xl/styles.xml", &changed_styles)?;
+    let parts = archive_parts(&with_styles)?;
+    let worksheet = parts
+        .get(&sheet.part)
+        .ok_or_else(|| ConvertError::MissingPart { part: sheet.part.clone() })?;
+    let changed_sheet = rewrite_cell_style(worksheet, address, style_index)?;
+    let output = rewrite_archive(&with_styles, &sheet.part, &changed_sheet)?;
+    let reopened = archive_parts(&output)?;
+    let entries = original
+        .iter()
+        .map(|(part, before)| {
+            let identical = reopened.get(part).is_some_and(|after| after == before);
+            PreservationEntry {
+                part: part.clone(),
+                byte_identical: identical,
+                reason: if identical { String::new() } else { "addressed cell style".into() },
+            }
+        })
+        .collect();
+    Ok((output, PreservationLedger { entries }))
+}
+
+/// Set one worksheet column width without rebuilding the workbook.
+pub fn xlsx_set_column_width(
+    bytes: &[u8],
+    sheet: &SourceLocator,
+    column: u32,
+    width: f64,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if column == 0 || column > 16_384 || !width.is_finite() || width <= 0.0 {
+        return Err(ConvertError::malformed("invalid XLSX column width"));
+    }
+    if sheet.format != "xlsx" || sheet.kind != SourceNodeKind::Sheet {
+        return Err(ConvertError::Unsupported(
+            "column width requires an XLSX sheet locator".into(),
+        ));
+    }
+    let original = archive_parts(bytes)?;
+    let worksheet = original
+        .get(&sheet.part)
+        .ok_or_else(|| ConvertError::MissingPart { part: sheet.part.clone() })?;
+    let changed = rewrite_column_width(worksheet, column, width)?;
+    write_changed_part(bytes, &original, &sheet.part, &changed, "addressed column width")
+}
+
+/// Add one empty worksheet to an existing workbook while preserving all existing parts.
+pub fn xlsx_add_sheet(
+    bytes: &[u8],
+    workbook: &SourceLocator,
+    name: &str,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    validate_sheet_name(name)?;
+    if workbook.format != "xlsx" || workbook.kind != SourceNodeKind::Workbook {
+        return Err(ConvertError::Unsupported(
+            "sheet addition requires an XLSX workbook locator".into(),
+        ));
+    }
+    let original = archive_parts(bytes)?;
+    let workbook_xml = std::str::from_utf8(&original["xl/workbook.xml"])
+        .map_err(|_| ConvertError::malformed("workbook XML is not UTF-8"))?;
+    if workbook_xml.contains(&format!("name=\"{}\"", xml_text(name))) {
+        return Err(ConvertError::malformed("XLSX sheet name already exists"));
+    }
+    let mut number = 1u32;
+    while original.contains_key(&format!("xl/worksheets/sheet{number}.xml")) {
+        number += 1;
+    }
+    let rid = format!("rIdGlinda{number}");
+    let sheet_id = number;
+    let workbook_changed = insert_before(
+        workbook_xml,
+        "</sheets>",
+        &format!(r#"<sheet name="{}" sheetId="{}" r:id="{}"/>"#, xml_text(name), sheet_id, rid),
+    )?;
+    let rels = std::str::from_utf8(&original["xl/_rels/workbook.xml.rels"])
+        .map_err(|_| ConvertError::malformed("workbook relationships are not UTF-8"))?;
+    let rels_changed = insert_before(
+        rels,
+        "</Relationships>",
+        &format!(
+            r#"<Relationship Id="{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{}.xml"/>"#,
+            rid, number
+        ),
+    )?;
+    let types = std::str::from_utf8(&original["[Content_Types].xml"])
+        .map_err(|_| ConvertError::malformed("content types are not UTF-8"))?;
+    let types_changed = insert_before(
+        types,
+        "</Types>",
+        &format!(
+            r#"<Override PartName="/xl/worksheets/sheet{}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#,
+            number
+        ),
+    )?;
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
+    let new_part = format!("xl/worksheets/sheet{number}.xml");
+    let output = rewrite_archive_parts(
+        bytes,
+        &[
+            ("xl/workbook.xml", workbook_changed.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", rels_changed.as_bytes()),
+            ("[Content_Types].xml", types_changed.as_bytes()),
+        ],
+        Some((&new_part, sheet_xml.as_bytes())),
+    )?;
+    let reopened = archive_parts(&output)?;
+    let mut entries: Vec<_> = original
+        .iter()
+        .map(|(part, before)| {
+            let identical = reopened.get(part).is_some_and(|after| after == before);
+            PreservationEntry {
+                part: part.clone(),
+                byte_identical: identical,
+                reason: if identical { String::new() } else { "sheet addition".into() },
+            }
+        })
+        .collect();
+    entries.push(PreservationEntry {
+        part: format!("xl/worksheets/sheet{number}.xml"),
+        byte_identical: false,
+        reason: "sheet addition".into(),
+    });
+    Ok((output, PreservationLedger { entries }))
+}
+
+fn insert_before(text: &str, marker: &str, addition: &str) -> Result<String, ConvertError> {
+    let index = text
+        .find(marker)
+        .ok_or_else(|| ConvertError::malformed(format!("missing XML marker {marker}")))?;
+    let mut output = text.to_string();
+    output.insert_str(index, addition);
+    Ok(output)
+}
+
+fn rewrite_archive_parts(
+    bytes: &[u8],
+    replacements: &[(&str, &[u8])],
+    added: Option<(&str, &[u8])>,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..input.len() {
+        let mut file = input.by_index(index).map_err(zip_error)?;
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(file.compression())
+            .last_modified_time(file.last_modified().unwrap_or_default());
+        if file.is_dir() {
+            output.add_directory(file.name(), options).map_err(zip_error)?;
+            continue;
+        }
+        output.start_file(file.name(), options).map_err(zip_error)?;
+        if let Some((_, replacement)) = replacements.iter().find(|(name, _)| *name == file.name()) {
+            output.write_all(replacement)?;
+        } else {
+            std::io::copy(&mut file, &mut output)?;
+        }
+    }
+    if let Some((name, body)) = added {
+        output.start_file(name, zip::write::SimpleFileOptions::default()).map_err(zip_error)?;
+        output.write_all(body)?;
+    }
+    Ok(output.finish().map_err(zip_error)?.into_inner())
+}
+
+fn write_column(writer: &mut Writer<Vec<u8>>, column: u32, width: f64) -> Result<(), ConvertError> {
+    let mut start = BytesStart::new("col");
+    let column = column.to_string();
+    let width = width.to_string();
+    start.push_attribute(("min", column.as_str()));
+    start.push_attribute(("max", column.as_str()));
+    start.push_attribute(("width", width.as_str()));
+    start.push_attribute(("customWidth", "1"));
+    writer.write_event(Event::Empty(start))?;
+    Ok(())
+}
+
+fn rewrite_column_width(xml: &[u8], column: u32, width: f64) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    let mut in_cols = false;
+    let mut found = false;
+    let mut has_cols = false;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) if start.name().as_ref() == b"cols" => {
+                has_cols = true;
+                in_cols = true;
+                writer.write_event(Event::Start(start.into_owned()))?;
+            }
+            Event::Empty(start)
+                if in_cols
+                    && start.name().as_ref() == b"col"
+                    && attribute(&start, b"min").as_deref()
+                        == Some(column.to_string().as_bytes())
+                    && attribute(&start, b"max").as_deref()
+                        == Some(column.to_string().as_bytes()) =>
+            {
+                write_column(&mut writer, column, width)?;
+                found = true;
+            }
+            Event::End(end) if end.name().as_ref() == b"cols" => {
+                if !found {
+                    write_column(&mut writer, column, width)?;
+                }
+                in_cols = false;
+                writer.write_event(Event::End(end.into_owned()))?;
+            }
+            Event::Start(start) if start.name().as_ref() == b"sheetData" && !has_cols => {
+                writer.write_event(Event::Start(BytesStart::new("cols")))?;
+                write_column(&mut writer, column, width)?;
+                writer.write_event(Event::End(BytesEnd::new("cols")))?;
+                writer.write_event(Event::Start(start.into_owned()))?;
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    Ok(writer.into_inner())
+}
+
+fn append_cell_style(
+    xml: &[u8],
+    fill_color: Option<&str>,
+    wrap_text: bool,
+) -> Result<(Vec<u8>, u32), ConvertError> {
+    let text =
+        std::str::from_utf8(xml).map_err(|_| ConvertError::malformed("styles XML is not UTF-8"))?;
+    let fill_count = text.matches("<fill>").count() as u32;
+    let cell_xfs_start = text
+        .find("<cellXfs")
+        .ok_or_else(|| ConvertError::malformed("styles XML has no cellXfs"))?;
+    let cell_xfs_end = text[cell_xfs_start..]
+        .find("</cellXfs>")
+        .map(|i| i + cell_xfs_start)
+        .ok_or_else(|| ConvertError::malformed("styles XML has no cellXfs end"))?;
+    let style_index = text[cell_xfs_start..cell_xfs_end].matches("<xf").count() as u32;
+    let fill = match fill_color {
+        Some(color) => format!(
+            r#"<fill><patternFill patternType="solid"><fgColor rgb="{}"/><bgColor indexed="64"/></patternFill></fill>"#,
+            xml_text(color)
+        ),
+        None => r#"<fill><patternFill patternType="none"/></fill>"#.into(),
+    };
+    let xf = format!(
+        r#"<xf numFmtId="0" fontId="0" fillId="{}" borderId="0" xfId="0" applyFill="1"{}>{}</xf>"#,
+        fill_count,
+        if wrap_text { " applyAlignment=\"1\"" } else { "" },
+        if wrap_text { "<alignment wrapText=\"1\"/>" } else { "" }
+    );
+    let fills_end =
+        text.find("</fills>").ok_or_else(|| ConvertError::malformed("styles XML has no fills"))?;
+    let mut changed = text.to_string();
+    changed.insert_str(fills_end, &fill);
+    let shifted_xfs_end = cell_xfs_end + fill.len();
+    changed.insert_str(shifted_xfs_end, &xf);
+    Ok((changed.into_bytes(), style_index))
+}
+
+fn rewrite_cell_style(
+    xml: &[u8],
+    address: &str,
+    style_index: u32,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    let mut found = false;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start)
+                if start.name().as_ref() == b"c"
+                    && attribute(&start, b"r").as_deref() == Some(address.as_bytes()) =>
+            {
+                writer.write_event(Event::Start(rewrite_reference_attr(
+                    &start,
+                    b"s",
+                    &style_index.to_string(),
+                )))?;
+                found = true;
+            }
+            Event::Empty(start)
+                if start.name().as_ref() == b"c"
+                    && attribute(&start, b"r").as_deref() == Some(address.as_bytes()) =>
+            {
+                writer.write_event(Event::Empty(rewrite_reference_attr(
+                    &start,
+                    b"s",
+                    &style_index.to_string(),
+                )))?;
+                found = true;
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    if !found {
+        return Err(ConvertError::malformed(format!("XLSX cell {address} is not present")));
+    }
+    Ok(writer.into_inner())
+}
+
+fn rewrite_sheet_name(xml: &[u8], old_name: &str, new_name: &str) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    let mut found = false;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Empty(start)
+                if start.name().as_ref() == b"sheet"
+                    && attribute(&start, b"name").as_deref() == Some(old_name.as_bytes()) =>
+            {
+                writer
+                    .write_event(Event::Empty(rewrite_reference_attr(&start, b"name", new_name)))?;
+                found = true;
+            }
+            Event::Start(start)
+                if start.name().as_ref() == b"sheet"
+                    && attribute(&start, b"name").as_deref() == Some(old_name.as_bytes()) =>
+            {
+                writer
+                    .write_event(Event::Start(rewrite_reference_attr(&start, b"name", new_name)))?;
+                found = true;
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    if !found {
+        return Err(ConvertError::malformed(format!("workbook has no sheet {old_name}")));
+    }
+    Ok(writer.into_inner())
+}
+
+fn validate_sheet_name(name: &str) -> Result<(), ConvertError> {
+    if name.is_empty()
+        || name.chars().count() > 31
+        || name
+            .chars()
+            .any(|character| matches!(character, ':' | '\\' | '/' | '?' | '*' | '[' | ']'))
+    {
+        return Err(ConvertError::malformed("invalid XLSX sheet name"));
+    }
+    Ok(())
+}
+
+fn xml_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn build_content_types(sheet_count: usize) -> String {
+    let sheets = (1..=sheet_count)
+        .map(|index| format!(r#"<Override PartName="/xl/worksheets/sheet{index}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#))
+        .collect::<String>();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>{sheets}</Types>"#
+    )
+}
+
+fn build_root_rels() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.into()
+}
+
+fn build_workbook(spec: &XlsxBuildWorkbook) -> String {
+    let sheets = spec
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(index, sheet)| {
+            let state = match sheet.visibility {
+                SpreadsheetSheetVisibility::Hidden => " state=\"hidden\"",
+                SpreadsheetSheetVisibility::VeryHidden => " state=\"veryHidden\"",
+                _ => "",
+            };
+            format!(
+                r#"<sheet name="{}" sheetId="{}"{} r:id="rId{}"/>"#,
+                xml_text(&sheet.name),
+                index + 1,
+                state,
+                index + 1
+            )
+        })
+        .collect::<String>();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{sheets}</sheets></workbook>"#
+    )
+}
+
+fn build_workbook_rels(sheet_count: usize) -> String {
+    let mut rels = (1..=sheet_count)
+        .map(|index| format!(r#"<Relationship Id="rId{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{index}.xml"/>"#))
+        .collect::<String>();
+    rels.push_str(&format!(r#"<Relationship Id="rId{}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#, sheet_count + 1));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>"#
+    )
+}
+
+fn color(value: &Option<String>) -> String {
+    value.as_ref().map(|value| format!(r#"<color rgb="{}"/>"#, xml_text(value))).unwrap_or_default()
+}
+
+fn build_styles(styles: &[XlsxBuildStyle]) -> String {
+    let custom_formats = styles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, style)| {
+            style.number_format.as_ref().map(|format| {
+                format!(r#"<numFmt numFmtId="{}" formatCode="{}"/>"#, 164 + index, xml_text(format))
+            })
+        })
+        .collect::<String>();
+    let num_formats = if custom_formats.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<numFmts count=\"{}\">{custom_formats}</numFmts>",
+            styles.iter().filter(|style| style.number_format.is_some()).count()
+        )
+    };
+    let fonts = styles
+        .iter()
+        .map(|style| {
+            format!(
+                "<font><sz val=\"11\"/><name val=\"Aptos\"/>{}{}</font>",
+                if style.bold { "<b/>" } else { "" },
+                color(&style.font_color)
+            )
+        })
+        .collect::<String>();
+    let fills = styles.iter().map(|style| match &style.fill_color {
+        Some(value) => format!(r#"<fill><patternFill patternType="solid"><fgColor rgb="{}"/><bgColor indexed="64"/></patternFill></fill>"#, xml_text(value)),
+        None => r#"<fill><patternFill patternType="none"/></fill>"#.into(),
+    }).collect::<String>();
+    let xfs = styles.iter().enumerate().map(|(index, style)| {
+        let alignment = if style.wrap_text || style.horizontal_alignment.is_some() || style.vertical_alignment.is_some() {
+            format!(r#"<alignment{}{}{} />"#,
+                style.horizontal_alignment.as_ref().map(|v| format!(" horizontal=\"{}\"", xml_text(v))).unwrap_or_default(),
+                style.vertical_alignment.as_ref().map(|v| format!(" vertical=\"{}\"", xml_text(v))).unwrap_or_default(),
+                if style.wrap_text { " wrapText=\"1\"" } else { "" })
+        } else { String::new() };
+        let number_format = if style.number_format.is_some() { 164 + index } else { 0 };
+        format!(r#"<xf numFmtId="{}" fontId="{}" fillId="{}" borderId="0" xfId="0" applyFont="1" applyFill="1"{}{}>{}</xf>"#, number_format, index + 1, index + 2, if alignment.is_empty() { "" } else { " applyAlignment=\"1\"" }, if style.number_format.is_some() { " applyNumberFormat=\"1\"" } else { "" }, alignment)
+    }).collect::<String>();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{num_formats}<fonts count="{}"><font><sz val="11"/><name val="Aptos"/></font>{fonts}</fonts><fills count="{}"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>{fills}</fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="{}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>{xfs}</cellXfs></styleSheet>"#,
+        styles.len() + 1,
+        styles.len() + 2,
+        styles.len() + 1
+    )
+}
+
+fn column_name(mut column: usize) -> String {
+    let mut result = String::new();
+    column += 1;
+    while column > 0 {
+        let remainder = (column - 1) % 26;
+        result.insert(0, (b'A' + remainder as u8) as char);
+        column = (column - 1) / 26;
+    }
+    result
+}
+
+fn build_sheet(sheet: &XlsxBuildSheet) -> Result<String, ConvertError> {
+    let columns = if sheet.column_widths.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<cols>{}</cols>",
+            sheet
+                .column_widths
+                .iter()
+                .enumerate()
+                .map(|(index, width)| format!(
+                    r#"<col min="{}" max="{}" width="{}" customWidth="1"/>"#,
+                    index + 1,
+                    index + 1,
+                    width
+                ))
+                .collect::<String>()
+        )
+    };
+    let mut rows = String::new();
+    for (row_index, row) in sheet.rows.iter().enumerate() {
+        let height = sheet
+            .row_heights
+            .get(row_index)
+            .map(|height| format!(" ht=\"{height}\" customHeight=\"1\""))
+            .unwrap_or_default();
+        rows.push_str(&format!("<row r=\"{}\"{}>", row_index + 1, height));
+        for (column_index, cell) in row.iter().enumerate() {
+            if cell.value.is_none() && cell.formula.is_none() && cell.style.is_none() {
+                continue;
+            }
+            let address = format!("{}{}", column_name(column_index), row_index + 1);
+            let style = cell.style.map(|index| format!(" s=\"{}\"", index + 1)).unwrap_or_default();
+            if let Some(formula) = &cell.formula {
+                rows.push_str(&format!(
+                    r#"<c r="{address}"{style}><f>{}</f></c>"#,
+                    xml_text(formula)
+                ));
+            } else if let Some(value) = &cell.value {
+                match value {
+                    XlsxValue::String(value) => rows.push_str(&format!(
+                        r#"<c r="{address}"{style} t="inlineStr"><is><t{}>{}</t></is></c>"#,
+                        if value.starts_with(char::is_whitespace)
+                            || value.ends_with(char::is_whitespace)
+                        {
+                            " xml:space=\"preserve\""
+                        } else {
+                            ""
+                        },
+                        xml_text(value)
+                    )),
+                    XlsxValue::Number(value) => {
+                        rows.push_str(&format!(r#"<c r="{address}"{style}><v>{value}</v></c>"#))
+                    }
+                    XlsxValue::Boolean(value) => rows.push_str(&format!(
+                        r#"<c r="{address}"{style} t="b"><v>{}</v></c>"#,
+                        if *value { 1 } else { 0 }
+                    )),
+                    XlsxValue::RichText(runs) => {
+                        validate_rich_text_runs(runs)?;
+                        rows.push_str(&format!(r#"<c r="{address}"{style} t="inlineStr"><is>"#));
+                        for run in runs {
+                            rows.push_str("<r>");
+                            if let Some(color) = &run.font_color {
+                                rows.push_str(&format!(r#"<rPr><color rgb="{color}"/></rPr>"#));
+                            }
+                            rows.push_str(&format!(
+                                "<t{}>{}</t></r>",
+                                if run.text.starts_with(char::is_whitespace)
+                                    || run.text.ends_with(char::is_whitespace)
+                                {
+                                    " xml:space=\"preserve\""
+                                } else {
+                                    ""
+                                },
+                                xml_text(&run.text)
+                            ));
+                        }
+                        rows.push_str("</is></c>");
+                    }
+                }
+            } else {
+                rows.push_str(&format!(r#"<c r="{address}"{style}/>"#));
+            }
+        }
+        rows.push_str("</row>");
+    }
+    let filter = sheet
+        .auto_filter
+        .as_ref()
+        .map(|reference| format!(r#"<autoFilter ref="{}"/>"#, xml_text(reference)))
+        .unwrap_or_default();
+    let protection = if sheet.protected {
+        "<sheetProtection sheet=\"1\" objects=\"1\" scenarios=\"1\"/>"
+    } else {
+        ""
+    };
+    let views = if sheet.frozen_rows == 0 {
+        String::new()
+    } else {
+        format!(
+            r#"<sheetViews><sheetView workbookViewId="0"><pane ySplit="{}" topLeftCell="A{}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>"#,
+            sheet.frozen_rows,
+            sheet.frozen_rows + 1
+        )
+    };
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{views}{columns}<sheetData>{rows}</sheetData>{filter}{protection}</worksheet>"#
+    ))
+}
+
+/// One package part's preservation outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservationEntry {
+    /// ZIP part name.
+    pub part: String,
+    /// Whether decompressed bytes equal the input part.
+    pub byte_identical: bool,
+    /// Why bytes changed, empty for preserved parts.
+    pub reason: String,
+}
+
+/// Structured account of what an XLSX operation preserved or changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservationLedger {
+    /// One row for every package part, in package order.
+    pub entries: Vec<PreservationEntry>,
+}
+
+/// One worksheet image placed using Excel's two-cell drawing anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxImagePlacement {
+    /// Zero-based data row (zero means Excel row 2, matching Glinda's templates).
+    pub row_index: u32,
+    /// Zero-based worksheet column.
+    pub column_index: u32,
+    /// PNG or JPEG bytes.
+    pub bytes: Vec<u8>,
+    /// `png`, `jpeg`, or `jpg`.
+    pub extension: String,
+}
+
+/// Raw package facts needed by exact workbook inspection without leaking ZIP access to callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxPackageEvidence {
+    /// Ordered non-directory package part names.
+    pub parts: Vec<String>,
+    /// DrawingML worksheet drawing parts.
+    pub drawings: Vec<String>,
+    /// Legacy VML drawing parts used by controls and comments.
+    pub vml_drawings: Vec<String>,
+    /// Form-control property parts.
+    pub control_properties: Vec<String>,
+}
+
+/// Compare 2 XLSX packages while allowing the named mutable parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxPackageComparison {
+    /// True when every non-mutable source part remains and matches.
+    pub passed: bool,
+    /// Number of non-mutable parts compared.
+    pub compared_part_count: u32,
+    /// Present in both packages but different.
+    pub mismatched_parts: Vec<String>,
+    /// Source parts absent from the output.
+    pub missing_parts: Vec<String>,
+    /// Output parts absent from the source.
+    pub extra_parts: Vec<String>,
+}
+
+/// Inspect package-level workbook structures used by exact production checks.
+pub fn xlsx_package_evidence(bytes: &[u8]) -> Result<XlsxPackageEvidence, ConvertError> {
+    let parts: Vec<_> = archive_parts(bytes)?.into_keys().collect();
+    Ok(XlsxPackageEvidence {
+        drawings: parts
+            .iter()
+            .filter(|p| p.starts_with("xl/drawings/drawing") && p.ends_with(".xml"))
+            .cloned()
+            .collect(),
+        vml_drawings: parts
+            .iter()
+            .filter(|p| p.starts_with("xl/drawings/") && p.ends_with(".vml"))
+            .cloned()
+            .collect(),
+        control_properties: parts
+            .iter()
+            .filter(|p| p.starts_with("xl/ctrlProps/"))
+            .cloned()
+            .collect(),
+        parts,
+    })
+}
+
+/// Compare decompressed package parts, excluding explicitly mutable prefixes or exact names.
+pub fn xlsx_compare_packages(
+    source: &[u8],
+    output: &[u8],
+    mutable_parts: &[String],
+) -> Result<XlsxPackageComparison, ConvertError> {
+    let source = archive_parts(source)?;
+    let output = archive_parts(output)?;
+    let mutable =
+        |name: &str| mutable_parts.iter().any(|item| name == item || name.starts_with(item));
+    let mut compared_part_count = 0;
+    let mut mismatched_parts = Vec::new();
+    let mut missing_parts = Vec::new();
+    for (name, before) in &source {
+        if mutable(name) {
+            continue;
+        }
+        match output.get(name) {
+            Some(after) => {
+                compared_part_count += 1;
+                if after != before {
+                    mismatched_parts.push(name.clone());
+                }
+            }
+            None if name == "xl/calcChain.xml" => {}
+            None => missing_parts.push(name.clone()),
+        }
+    }
+    let extra_parts = output
+        .keys()
+        .filter(|name| !source.contains_key(*name) && !mutable(name))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(XlsxPackageComparison {
+        passed: compared_part_count > 0
+            && mismatched_parts.is_empty()
+            && missing_parts.is_empty()
+            && extra_parts.is_empty(),
+        compared_part_count,
+        mismatched_parts,
+        missing_parts,
+        extra_parts,
+    })
+}
+
+/// Replace a worksheet's image anchors, creating its drawing relationship when absent.
+pub fn xlsx_set_sheet_images(
+    bytes: &[u8],
+    sheet: &SourceLocator,
+    placements: &[XlsxImagePlacement],
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if sheet.format != "xlsx"
+        || sheet.kind != SourceNodeKind::Sheet
+        || !sheet.part.starts_with("xl/worksheets/")
+    {
+        return Err(ConvertError::Unsupported(
+            "worksheet images require an XLSX sheet locator".into(),
+        ));
+    }
+    if placements.is_empty() {
+        return xlsx_noop(bytes);
+    }
+    for placement in placements {
+        if !matches!(placement.extension.to_ascii_lowercase().as_str(), "png" | "jpeg" | "jpg")
+            || placement.bytes.is_empty()
+        {
+            return Err(ConvertError::malformed("worksheet image must be non-empty PNG or JPEG"));
+        }
+    }
+    let original = archive_parts(bytes)?;
+    let base = sheet.part.trim_start_matches("xl/worksheets/").trim_end_matches(".xml");
+    let sheet_rels_part = format!("xl/worksheets/_rels/{base}.xml.rels");
+    let existing_drawing = original
+        .get(&sheet_rels_part)
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .and_then(drawing_relationship);
+    let mut drawing_number = 1u32;
+    while original.contains_key(&format!("xl/drawings/drawing{drawing_number}.xml")) {
+        drawing_number += 1;
+    }
+    let (relationship_id, drawing_part) = existing_drawing.unwrap_or_else(|| {
+        ("rIdAnydocDrawing".into(), format!("xl/drawings/drawing{drawing_number}.xml"))
+    });
+    if let Some(number) = drawing_part
+        .strip_prefix("xl/drawings/drawing")
+        .and_then(|value| value.strip_suffix(".xml"))
+        .and_then(|value| value.parse().ok())
+    {
+        drawing_number = number;
+    }
+    let drawing_rels = format!("xl/drawings/_rels/drawing{drawing_number}.xml.rels");
+    let mut media_number = 1u32;
+    while original.keys().any(|p| p.starts_with(&format!("xl/media/image{media_number}."))) {
+        media_number += 1;
+    }
+    let mut anchors = String::new();
+    let mut relationships = String::new();
+    let mut additions: Vec<(String, Vec<u8>)> = Vec::new();
+    for (index, placement) in placements.iter().enumerate() {
+        let extension = placement.extension.to_ascii_lowercase();
+        let extension = if extension == "jpg" { "jpeg".to_string() } else { extension };
+        let image_number = media_number + index as u32;
+        let relationship = format!("rId{}", index + 1);
+        let media_part = format!("xl/media/image{image_number}.{extension}");
+        additions.push((media_part.clone(), placement.bytes.clone()));
+        relationships.push_str(&format!(r#"<Relationship Id="{relationship}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image{image_number}.{extension}"/>"#));
+        let row = placement.row_index + 1;
+        let col = placement.column_index;
+        let margin = 114_300u32;
+        let size = 1_428_750u32;
+        anchors.push_str(&format!(r#"<xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>{col}</xdr:col><xdr:colOff>{margin}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{margin}</xdr:rowOff></xdr:from><xdr:to><xdr:col>{col}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:to><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{}" name="Picture {}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1" noChangeArrowheads="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="{relationship}" cstate="print"/><a:srcRect/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr bwMode="auto"><a:xfrm><a:off x="0" y="0"/><a:ext cx="{size}" cy="{size}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>"#, margin + size, margin + size, index + 2, index + 2));
+    }
+    let drawing_xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">{anchors}</xdr:wsDr>"#).into_bytes();
+    let drawing_rels_xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{relationships}</Relationships>"#).into_bytes();
+    let is_new_drawing = !original.contains_key(&drawing_part);
+    let sheet_xml = std::str::from_utf8(&original[&sheet.part])
+        .map_err(|_| ConvertError::malformed("worksheet is not UTF-8 XML"))?;
+    let sheet_changed = if is_new_drawing {
+        insert_before(
+            sheet_xml,
+            "</worksheet>",
+            &format!(
+                r#"<drawing xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="{relationship_id}"/>"#
+            ),
+        )?
+    } else {
+        sheet_xml.to_string()
+    };
+    let sheet_rels_changed = if !is_new_drawing {
+        std::str::from_utf8(&original[&sheet_rels_part])
+            .map_err(|_| ConvertError::malformed("worksheet relationships are not UTF-8 XML"))?
+            .to_string()
+    } else if let Some(value) = original.get(&sheet_rels_part) {
+        insert_before(
+            std::str::from_utf8(value).map_err(|_| {
+                ConvertError::malformed("worksheet relationships are not UTF-8 XML")
+            })?,
+            "</Relationships>",
+            &format!(
+                r#"<Relationship Id="{relationship_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing{drawing_number}.xml"/>"#
+            ),
+        )?
+    } else {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="{relationship_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing{drawing_number}.xml"/></Relationships>"#
+        )
+    };
+    let mut replacements = vec![(sheet.part.as_str(), sheet_changed.as_bytes())];
+    if !is_new_drawing {
+        replacements.push((drawing_part.as_str(), drawing_xml.as_slice()));
+        if original.contains_key(&drawing_rels) {
+            replacements.push((drawing_rels.as_str(), drawing_rels_xml.as_slice()));
+        }
+    }
+    let mut current = rewrite_archive_parts(bytes, &replacements, None)?;
+    if original.contains_key(&sheet_rels_part) {
+        current = rewrite_archive_parts(
+            &current,
+            &[(sheet_rels_part.as_str(), sheet_rels_changed.as_bytes())],
+            None,
+        )?;
+    } else {
+        current = rewrite_archive_parts(
+            &current,
+            &[],
+            Some((&sheet_rels_part, sheet_rels_changed.as_bytes())),
+        )?;
+    }
+    for (name, body) in additions {
+        current = rewrite_archive_parts(&current, &[], Some((&name, &body)))?;
+    }
+    if is_new_drawing {
+        current = rewrite_archive_parts(&current, &[], Some((&drawing_part, &drawing_xml)))?;
+        current = rewrite_archive_parts(&current, &[], Some((&drawing_rels, &drawing_rels_xml)))?;
+        let parts = archive_parts(&current)?;
+        let content_types = std::str::from_utf8(&parts["[Content_Types].xml"])
+            .map_err(|_| ConvertError::malformed("content types are not UTF-8 XML"))?;
+        let mut additions = format!(
+            r#"<Override PartName="/{drawing_part}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#
+        );
+        for extension in placements
+            .iter()
+            .map(|p| p.extension.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let extension = if extension == "jpg" { "jpeg" } else { extension.as_str() };
+            if !content_types.contains(&format!(r#"Extension="{extension}""#)) {
+                let mime = if extension == "png" { "image/png" } else { "image/jpeg" };
+                additions.push_str(&format!(
+                    r#"<Default Extension="{extension}" ContentType="{mime}"/>"#
+                ));
+            }
+        }
+        let changed = insert_before(content_types, "</Types>", &additions)?;
+        current = rewrite_archive(&current, "[Content_Types].xml", changed.as_bytes())?;
+    } else if !original.contains_key(&drawing_rels) {
+        current = rewrite_archive_parts(&current, &[], Some((&drawing_rels, &drawing_rels_xml)))?;
+    }
+    let reopened = archive_parts(&current)?;
+    let entries = reopened
+        .iter()
+        .map(|(part, after)| PreservationEntry {
+            part: part.clone(),
+            byte_identical: original.get(part).is_some_and(|before| before == after),
+            reason: if original.get(part).is_some_and(|before| before == after) {
+                String::new()
+            } else {
+                "worksheet image creation".into()
+            },
+        })
+        .collect();
+    Ok((current, PreservationLedger { entries }))
+}
+
+fn drawing_relationship(xml: &str) -> Option<(String, String)> {
+    for tail in xml.match_indices("<Relationship").map(|(index, _)| &xml[index..]) {
+        let tag = tail.get(..tail.find('>')? + 1)?;
+        if !tag.contains("/drawing\"") {
+            continue;
+        }
+        let attribute = |name: &str| {
+            let start = tag.find(&format!(r#"{name}=""#))? + name.len() + 2;
+            let end = start + tag[start..].find('"')?;
+            Some(tag[start..end].to_string())
+        };
+        let id = attribute("Id")?;
+        let target = attribute("Target")?;
+        let part = if target.starts_with("/") {
+            target.trim_start_matches('/').to_string()
+        } else {
+            format!("xl/{}", target.trim_start_matches("../"))
+        };
+        return Some((id, part));
+    }
+    None
+}
+
+impl PreservationLedger {
+    /// True when every package part is byte-identical.
+    pub fn is_byte_identical(&self) -> bool {
+        self.entries.iter().all(|entry| entry.byte_identical)
+    }
+}
+
+/// Validate that a no-op returns the exact original bytes and a complete ledger.
+pub fn xlsx_noop(bytes: &[u8]) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    let entries = archive_parts(bytes)?
+        .into_keys()
+        .map(|part| PreservationEntry { part, byte_identical: true, reason: String::new() })
+        .collect();
+    Ok((bytes.to_vec(), PreservationLedger { entries }))
+}
+
+/// Apply one safe XLSX cell edit using a locator returned by `to_document_with_source`.
+pub fn xlsx_edit_cell(
+    bytes: &[u8],
+    locator: &SourceLocator,
+    edit: XlsxCellEdit,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if locator.format != "xlsx" || locator.kind != SourceNodeKind::Cell {
+        return Err(ConvertError::Unsupported(
+            "spreadsheet writing is available only for reader-produced XLSX cell locators".into(),
+        ));
+    }
+    let address = locator
+        .native_id
+        .as_deref()
+        .ok_or_else(|| ConvertError::malformed("XLSX cell locator has no A1 address"))?;
+    if !locator.part.starts_with("xl/worksheets/") {
+        return Err(ConvertError::malformed("XLSX cell locator has no worksheet part"));
+    }
+    let original = archive_parts(bytes)?;
+    let worksheet = original
+        .get(&locator.part)
+        .ok_or_else(|| ConvertError::MissingPart { part: locator.part.clone() })?;
+    let changed = rewrite_cell(worksheet, address, &edit, false)?;
+    let output = rewrite_archive(bytes, &locator.part, &changed)?;
+    let reopened = archive_parts(&output)?;
+    let entries = original
+        .iter()
+        .map(|(part, before)| {
+            let identical = reopened.get(part).is_some_and(|after| after == before);
+            PreservationEntry {
+                part: part.clone(),
+                byte_identical: identical,
+                reason: if identical { String::new() } else { "addressed worksheet edit".into() },
+            }
+        })
+        .collect();
+    Ok((output, PreservationLedger { entries }))
+}
+
+/// Set or create a cell by A1 address within a reader-produced worksheet locator.
+///
+/// This is the creation form used by template population: the sheet identity still
+/// comes from the reader, while the new cell address is an explicit mutation input.
+pub fn xlsx_edit_cell_at(
+    bytes: &[u8],
+    sheet: &SourceLocator,
+    address: &str,
+    edit: XlsxCellEdit,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if sheet.format != "xlsx"
+        || sheet.kind != SourceNodeKind::Sheet
+        || !sheet.part.starts_with("xl/worksheets/")
+    {
+        return Err(ConvertError::Unsupported(
+            "cell creation requires a reader-produced XLSX sheet locator".into(),
+        ));
+    }
+    parse_address(address)?;
+    let original = archive_parts(bytes)?;
+    let worksheet = original
+        .get(&sheet.part)
+        .ok_or_else(|| ConvertError::MissingPart { part: sheet.part.clone() })?;
+    let changed = rewrite_cell(worksheet, address, &edit, true)?;
+    write_changed_part(bytes, &original, &sheet.part, &changed, "addressed worksheet edit")
+}
+
+/// Resize a reader-produced XLSX table without rebuilding its worksheet.
+pub fn xlsx_resize_table(
+    bytes: &[u8],
+    table: &SourceLocator,
+    reference: &str,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if table.format != "xlsx"
+        || table.kind != SourceNodeKind::Table
+        || !table.part.starts_with("xl/tables/")
+    {
+        return Err(ConvertError::Unsupported(
+            "table resize requires a reader-produced XLSX table locator".into(),
+        ));
+    }
+    let (start, end) = reference
+        .split_once(':')
+        .ok_or_else(|| ConvertError::malformed("XLSX table reference must be a range"))?;
+    parse_address(start)?;
+    parse_address(end)?;
+    let original = archive_parts(bytes)?;
+    let xml = original
+        .get(&table.part)
+        .ok_or_else(|| ConvertError::MissingPart { part: table.part.clone() })?;
+    let changed = rewrite_table_reference(xml, reference)?;
+    write_changed_part(bytes, &original, &table.part, &changed, "addressed table resize")
+}
+
+/// Ensure a table contains the requested number of data rows by cloning its template row.
+/// Styles, formulas and other cell children are retained; values are cleared unless a formula exists.
+pub fn xlsx_ensure_table_rows(
+    bytes: &[u8],
+    sheet: &SourceLocator,
+    table: &SourceLocator,
+    template_row: u32,
+    row_count: u32,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if row_count == 0 {
+        return Err(ConvertError::malformed("XLSX table row count must be positive"));
+    }
+    if sheet.format != "xlsx" || sheet.kind != SourceNodeKind::Sheet {
+        return Err(ConvertError::Unsupported(
+            "table growth requires an XLSX sheet locator".into(),
+        ));
+    }
+    if table.format != "xlsx" || table.kind != SourceNodeKind::Table {
+        return Err(ConvertError::Unsupported(
+            "table growth requires an XLSX table locator".into(),
+        ));
+    }
+    let original = archive_parts(bytes)?;
+    let table_xml = original
+        .get(&table.part)
+        .ok_or_else(|| ConvertError::MissingPart { part: table.part.clone() })?;
+    let reference = table_reference(table_xml)?;
+    let (start, end) = reference
+        .split_once(':')
+        .ok_or_else(|| ConvertError::malformed("table has invalid range"))?;
+    let (header_row, start_column) = parse_address(start)?;
+    let (current_end_row, end_column) = parse_address(end)?;
+    if template_row <= header_row || template_row > current_end_row {
+        return Err(ConvertError::malformed("template row is outside the table data range"));
+    }
+    let last_row = template_row
+        .checked_add(row_count - 1)
+        .ok_or_else(|| ConvertError::malformed("table row count overflow"))?;
+    if last_row > 1_048_576 {
+        return Err(ConvertError::malformed("table exceeds worksheet row limit"));
+    }
+    let worksheet = original
+        .get(&sheet.part)
+        .ok_or_else(|| ConvertError::MissingPart { part: sheet.part.clone() })?;
+    let changed_sheet = clone_template_rows(worksheet, template_row, last_row)?;
+    let intermediate = rewrite_archive(bytes, &sheet.part, &changed_sheet)?;
+    let end_address =
+        format!("{}{}", column_name((end_column - 1) as usize), current_end_row.max(last_row));
+    let new_reference =
+        format!("{}{}:{end_address}", column_name((start_column - 1) as usize), header_row);
+    let intermediate_parts = archive_parts(&intermediate)?;
+    let changed_table =
+        rewrite_table_reference_with_filter(&intermediate_parts[&table.part], &new_reference)?;
+    let output = rewrite_archive(&intermediate, &table.part, &changed_table)?;
+    let reopened = archive_parts(&output)?;
+    let entries = original
+        .iter()
+        .map(|(part, before)| {
+            let identical = reopened.get(part).is_some_and(|after| after == before);
+            PreservationEntry {
+                part: part.clone(),
+                byte_identical: identical,
+                reason: if identical { String::new() } else { "table row expansion".into() },
+            }
+        })
+        .collect();
+    Ok((output, PreservationLedger { entries }))
+}
+
+fn table_reference(xml: &[u8]) -> Result<String, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) | Event::Empty(start) if start.name().as_ref() == b"table" => {
+                return attribute(&start, b"ref")
+                    .and_then(|value| String::from_utf8(value).ok())
+                    .ok_or_else(|| ConvertError::malformed("XLSX table has no reference"));
+            }
+            Event::Eof => return Err(ConvertError::malformed("XLSX table has no table root")),
+            _ => {}
+        }
+    }
+}
+
+fn clone_template_rows(
+    xml: &[u8],
+    template_row: u32,
+    last_row: u32,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    let mut template = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start)
+                if start.name().as_ref() == b"row"
+                    && attribute(&start, b"r").as_deref()
+                        == Some(template_row.to_string().as_bytes()) =>
+            {
+                let mut row_writer = Writer::new(Vec::new());
+                row_writer.write_event(Event::Start(start.clone().into_owned()))?;
+                writer.write_event(Event::Start(start.into_owned()))?;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let event = reader.read_event().map_err(xml_error)?.into_owned();
+                    match &event {
+                        Event::Start(_) => depth += 1,
+                        Event::End(_) => depth -= 1,
+                        _ => {}
+                    }
+                    row_writer.write_event(event.clone())?;
+                    writer.write_event(event)?;
+                }
+                template = Some(row_writer.into_inner());
+            }
+            Event::End(end) if end.name().as_ref() == b"sheetData" => {
+                let template = template
+                    .as_ref()
+                    .ok_or_else(|| ConvertError::malformed("template table row is missing"))?;
+                for row in template_row + 1..=last_row {
+                    writer.get_mut().write_all(&rewrite_cloned_row(
+                        template,
+                        template_row,
+                        row,
+                    )?)?;
+                }
+                writer.write_event(Event::End(end.into_owned()))?;
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    Ok(writer.into_inner())
+}
+
+fn rewrite_cloned_row(
+    xml: &[u8],
+    source_row: u32,
+    target_row: u32,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) if start.name().as_ref() == b"row" => {
+                writer.write_event(Event::Start(rewrite_reference_attr(
+                    &start,
+                    b"r",
+                    &target_row.to_string(),
+                )))?;
+            }
+            Event::Start(start) if start.name().as_ref() == b"c" => {
+                let old = attribute(&start, b"r")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .unwrap_or_default();
+                let column = old.trim_end_matches(|c: char| c.is_ascii_digit());
+                writer.write_event(Event::Start(rewrite_reference_attr(
+                    &start,
+                    b"r",
+                    &format!("{column}{target_row}"),
+                )))?;
+            }
+            Event::Empty(start) if start.name().as_ref() == b"c" => {
+                let old = attribute(&start, b"r")
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .unwrap_or_default();
+                let column = old.trim_end_matches(|c: char| c.is_ascii_digit());
+                writer.write_event(Event::Empty(rewrite_reference_attr(
+                    &start,
+                    b"r",
+                    &format!("{column}{target_row}"),
+                )))?;
+            }
+            Event::Start(start) if matches!(start.name().as_ref(), b"v" | b"is") => {
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match reader.read_event().map_err(xml_error)? {
+                        Event::Start(_) => depth += 1,
+                        Event::End(_) => depth -= 1,
+                        Event::Eof => {
+                            return Err(ConvertError::malformed("unterminated XLSX cell value"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    let _ = source_row;
+    Ok(writer.into_inner())
+}
+
+fn rewrite_reference_attr(start: &BytesStart<'_>, name: &[u8], value: &str) -> BytesStart<'static> {
+    let mut replacement =
+        BytesStart::new(String::from_utf8_lossy(start.name().as_ref()).into_owned());
+    for attr in start.attributes().flatten() {
+        if attr.key.as_ref() != name {
+            replacement.push_attribute(attr);
+        }
+    }
+    replacement.push_attribute((std::str::from_utf8(name).unwrap_or("r"), value));
+    replacement
+}
+
+fn rewrite_table_reference_with_filter(
+    xml: &[u8],
+    reference: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) if matches!(start.name().as_ref(), b"table" | b"autoFilter") => {
+                writer
+                    .write_event(Event::Start(rewrite_reference_attr(&start, b"ref", reference)))?
+            }
+            Event::Empty(start) if matches!(start.name().as_ref(), b"table" | b"autoFilter") => {
+                writer
+                    .write_event(Event::Empty(rewrite_reference_attr(&start, b"ref", reference)))?
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    Ok(writer.into_inner())
+}
+
+/// Edit a worksheet cell inside an XLSX package embedded in a PPTX part.
+pub fn pptx_edit_embedded_xlsx_cell_at(
+    bytes: &[u8],
+    embedded: &SourceLocator,
+    sheet_name: &str,
+    address: &str,
+    edit: XlsxCellEdit,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if embedded.format != "pptx"
+        || embedded.kind != SourceNodeKind::PackagePart
+        || !embedded.part.starts_with("ppt/embeddings/")
+    {
+        return Err(ConvertError::Unsupported(
+            "nested workbook edit requires a reader-produced PPTX embedding locator".into(),
+        ));
+    }
+    let original = archive_parts(bytes)?;
+    let workbook = original
+        .get(&embedded.part)
+        .ok_or_else(|| ConvertError::MissingPart { part: embedded.part.clone() })?;
+    let parsed = crate::formats::parse_with_source(workbook, crate::Format::Excel)?;
+    let sheet = parsed
+        .source
+        .nodes
+        .iter()
+        .find(|node| {
+            node.locator.kind == SourceNodeKind::Sheet
+                && node.locator.native_name.as_deref() == Some(sheet_name)
+        })
+        .ok_or_else(|| {
+            ConvertError::malformed(format!("embedded workbook has no sheet {sheet_name}"))
+        })?;
+    let (changed, _) = xlsx_edit_cell_at(workbook, &sheet.locator, address, edit)?;
+    write_changed_part(
+        bytes,
+        &original,
+        &embedded.part,
+        &changed,
+        "addressed embedded workbook edit",
+    )
+}
+
+fn write_changed_part(
+    bytes: &[u8],
+    original: &BTreeMap<String, Vec<u8>>,
+    part: &str,
+    changed: &[u8],
+    reason: &str,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    let output = rewrite_archive(bytes, part, changed)?;
+    let reopened = archive_parts(&output)?;
+    let entries = original
+        .iter()
+        .map(|(name, before)| {
+            let identical = reopened.get(name).is_some_and(|after| after == before);
+            PreservationEntry {
+                part: name.clone(),
+                byte_identical: identical,
+                reason: if identical { String::new() } else { reason.into() },
+            }
+        })
+        .collect();
+    Ok((output, PreservationLedger { entries }))
+}
+
+fn archive_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ConvertError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| {
+        ConvertError::malformed(format!("not a readable XLSX archive: {error}"))
+    })?;
+    let mut parts = BTreeMap::new();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(zip_error)?;
+        if file.is_dir() {
+            continue;
+        }
+        let mut part = Vec::new();
+        file.read_to_end(&mut part)?;
+        parts.insert(file.name().to_string(), part);
+    }
+    Ok(parts)
+}
+
+fn rewrite_archive(
+    bytes: &[u8],
+    target: &str,
+    replacement: &[u8],
+) -> Result<Vec<u8>, ConvertError> {
+    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..input.len() {
+        let mut file = input.by_index(index).map_err(zip_error)?;
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(file.compression())
+            .last_modified_time(file.last_modified().unwrap_or_default());
+        if file.is_dir() {
+            output.add_directory(file.name(), options).map_err(zip_error)?;
+            continue;
+        }
+        output.start_file(file.name(), options).map_err(zip_error)?;
+        if file.name() == target {
+            output.write_all(replacement)?;
+        } else {
+            std::io::copy(&mut file, &mut output)?;
+        }
+    }
+    Ok(output.finish().map_err(zip_error)?.into_inner())
+}
+
+fn rewrite_cell(
+    xml: &[u8],
+    address: &str,
+    edit: &XlsxCellEdit,
+    allow_insert: bool,
+) -> Result<Vec<u8>, ConvertError> {
+    let (target_row, target_col) = parse_address(address)?;
+    let inherited_style = worksheet_column_style(xml, target_col)?;
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    let mut found = false;
+    let mut in_sheet_data = false;
+    let mut current_row = None;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) if start.name().as_ref() == b"sheetData" => {
+                in_sheet_data = true;
+                writer.write_event(Event::Start(start.into_owned()))?;
+            }
+            Event::Start(start) if in_sheet_data && start.name().as_ref() == b"row" => {
+                let row = attribute(&start, b"r")
+                    .and_then(|value| std::str::from_utf8(&value).ok()?.parse().ok())
+                    .unwrap_or(0);
+                if allow_insert && !found && row > target_row {
+                    write_new_row(
+                        &mut writer,
+                        address,
+                        target_row,
+                        edit,
+                        inherited_style.as_deref(),
+                    )?;
+                    found = true;
+                }
+                current_row = Some(row);
+                writer.write_event(Event::Start(start.into_owned()))?;
+            }
+            Event::Start(start)
+                if start.name().as_ref() == b"c"
+                    && attribute(&start, b"r").as_deref() == Some(address.as_bytes()) =>
+            {
+                found = true;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match reader.read_event().map_err(xml_error)? {
+                        Event::Start(_) => depth += 1,
+                        Event::End(_) => depth -= 1,
+                        Event::Eof => {
+                            return Err(ConvertError::malformed("unterminated XLSX cell"));
+                        }
+                        _ => {}
+                    }
+                }
+                write_cell(&mut writer, &start, address, edit)?;
+            }
+            Event::Start(start)
+                if allow_insert
+                    && !found
+                    && current_row == Some(target_row)
+                    && start.name().as_ref() == b"c"
+                    && attribute(&start, b"r")
+                        .and_then(|value| std::str::from_utf8(&value).ok()?.parse::<String>().ok())
+                        .and_then(|value| parse_address(&value).ok())
+                        .is_some_and(|(_, column)| column > target_col) =>
+            {
+                write_new_cell(&mut writer, address, edit, inherited_style.as_deref())?;
+                found = true;
+                writer.write_event(Event::Start(start.into_owned()))?;
+            }
+            Event::Empty(start)
+                if start.name().as_ref() == b"c"
+                    && attribute(&start, b"r").as_deref() == Some(address.as_bytes()) =>
+            {
+                found = true;
+                write_cell(&mut writer, &start, address, edit)?;
+            }
+            Event::End(end) if end.name().as_ref() == b"row" => {
+                if allow_insert && !found && current_row == Some(target_row) {
+                    write_new_cell(&mut writer, address, edit, inherited_style.as_deref())?;
+                    found = true;
+                }
+                current_row = None;
+                writer.write_event(Event::End(end.into_owned()))?;
+            }
+            Event::End(end) if end.name().as_ref() == b"sheetData" => {
+                if allow_insert && !found {
+                    write_new_row(
+                        &mut writer,
+                        address,
+                        target_row,
+                        edit,
+                        inherited_style.as_deref(),
+                    )?;
+                    found = true;
+                }
+                in_sheet_data = false;
+                writer.write_event(Event::End(end.into_owned()))?;
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    if !found {
+        return Err(ConvertError::malformed(format!("XLSX cell {address} is not present")));
+    }
+    Ok(writer.into_inner())
+}
+
+fn write_new_row(
+    writer: &mut Writer<Vec<u8>>,
+    address: &str,
+    row: u32,
+    edit: &XlsxCellEdit,
+    style: Option<&str>,
+) -> Result<(), ConvertError> {
+    let mut start = BytesStart::new("row");
+    let row_text = row.to_string();
+    start.push_attribute(("r", row_text.as_str()));
+    writer.write_event(Event::Start(start))?;
+    write_new_cell(writer, address, edit, style)?;
+    writer.write_event(Event::End(BytesEnd::new("row")))?;
+    Ok(())
+}
+
+fn write_new_cell(
+    writer: &mut Writer<Vec<u8>>,
+    address: &str,
+    edit: &XlsxCellEdit,
+    style: Option<&str>,
+) -> Result<(), ConvertError> {
+    let mut start = BytesStart::new("c");
+    start.push_attribute(("r", address));
+    if let Some(style) = style {
+        start.push_attribute(("s", style));
+    }
+    write_cell(writer, &start, address, edit)
+}
+
+fn worksheet_column_style(xml: &[u8], target_column: u32) -> Result<Option<String>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) | Event::Empty(start) if start.name().as_ref() == b"col" => {
+                let min = attribute(&start, b"min")
+                    .and_then(|value| std::str::from_utf8(&value).ok()?.parse::<u32>().ok());
+                let max = attribute(&start, b"max")
+                    .and_then(|value| std::str::from_utf8(&value).ok()?.parse::<u32>().ok());
+                if min.is_some_and(|min| min <= target_column)
+                    && max.is_some_and(|max| target_column <= max)
+                {
+                    return Ok(
+                        attribute(&start, b"style").and_then(|value| String::from_utf8(value).ok())
+                    );
+                }
+            }
+            Event::Start(start) if start.name().as_ref() == b"sheetData" => return Ok(None),
+            Event::Eof => return Ok(None),
+            _ => {}
+        }
+    }
+}
+
+fn parse_address(address: &str) -> Result<(u32, u32), ConvertError> {
+    let split = address
+        .find(|character: char| character.is_ascii_digit())
+        .ok_or_else(|| ConvertError::malformed("invalid XLSX cell address"))?;
+    let (letters, digits) = address.split_at(split);
+    if letters.is_empty()
+        || digits.is_empty()
+        || !letters.chars().all(|c| c.is_ascii_alphabetic())
+        || !digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(ConvertError::malformed("invalid XLSX cell address"));
+    }
+    let row: u32 = digits.parse().map_err(|_| ConvertError::malformed("invalid XLSX cell row"))?;
+    let mut column = 0u32;
+    for letter in letters.bytes() {
+        column = column
+            .checked_mul(26)
+            .and_then(|value| value.checked_add((letter.to_ascii_uppercase() - b'A' + 1) as u32))
+            .ok_or_else(|| ConvertError::malformed("invalid XLSX cell column"))?;
+    }
+    if row == 0 || column == 0 || row > 1_048_576 || column > 16_384 {
+        return Err(ConvertError::malformed("XLSX cell address is outside worksheet limits"));
+    }
+    Ok((row, column))
+}
+
+fn rewrite_table_reference(xml: &[u8], reference: &str) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    let mut found = false;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) if start.name().as_ref() == b"table" => {
+                let mut replacement = BytesStart::new("table");
+                for attr in start.attributes().flatten() {
+                    if attr.key.as_ref() != b"ref" {
+                        replacement.push_attribute(attr);
+                    }
+                }
+                replacement.push_attribute(("ref", reference));
+                writer.write_event(Event::Start(replacement))?;
+                found = true;
+            }
+            Event::Empty(start) if start.name().as_ref() == b"table" => {
+                let mut replacement = BytesStart::new("table");
+                for attr in start.attributes().flatten() {
+                    if attr.key.as_ref() != b"ref" {
+                        replacement.push_attribute(attr);
+                    }
+                }
+                replacement.push_attribute(("ref", reference));
+                writer.write_event(Event::Empty(replacement))?;
+                found = true;
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    if !found {
+        return Err(ConvertError::malformed("XLSX table part has no table root"));
+    }
+    Ok(writer.into_inner())
+}
+
+fn write_cell(
+    writer: &mut Writer<Vec<u8>>,
+    original: &BytesStart<'_>,
+    address: &str,
+    edit: &XlsxCellEdit,
+) -> Result<(), ConvertError> {
+    let mut cell = BytesStart::new("c");
+    for attr in original.attributes().flatten() {
+        if attr.key.as_ref() != b"t" {
+            cell.push_attribute(attr);
+        }
+    }
+    if attribute(original, b"r").is_none() {
+        cell.push_attribute(("r", address));
+    }
+    match edit {
+        XlsxCellEdit::SetValue(XlsxValue::String(value)) => {
+            cell.push_attribute(("t", "inlineStr"));
+            writer.write_event(Event::Start(cell))?;
+            writer.write_event(Event::Start(BytesStart::new("is")))?;
+            let mut text = BytesStart::new("t");
+            if value.starts_with(char::is_whitespace) || value.ends_with(char::is_whitespace) {
+                text.push_attribute(("xml:space", "preserve"));
+            }
+            writer.write_event(Event::Start(text))?;
+            writer.write_event(Event::Text(BytesText::new(value)))?;
+            writer.write_event(Event::End(BytesEnd::new("t")))?;
+            writer.write_event(Event::End(BytesEnd::new("is")))?;
+        }
+        XlsxCellEdit::SetValue(XlsxValue::Number(value)) => {
+            writer.write_event(Event::Start(cell))?;
+            write_text_element(writer, "v", &value.to_string())?;
+        }
+        XlsxCellEdit::SetValue(XlsxValue::Boolean(value)) => {
+            cell.push_attribute(("t", "b"));
+            writer.write_event(Event::Start(cell))?;
+            write_text_element(writer, "v", if *value { "1" } else { "0" })?;
+        }
+        XlsxCellEdit::SetValue(XlsxValue::RichText(runs)) => {
+            validate_rich_text_runs(runs)?;
+            cell.push_attribute(("t", "inlineStr"));
+            writer.write_event(Event::Start(cell))?;
+            writer.write_event(Event::Start(BytesStart::new("is")))?;
+            for run in runs {
+                writer.write_event(Event::Start(BytesStart::new("r")))?;
+                if let Some(color) = &run.font_color {
+                    writer.write_event(Event::Start(BytesStart::new("rPr")))?;
+                    let mut color_element = BytesStart::new("color");
+                    color_element.push_attribute(("rgb", color.as_str()));
+                    writer.write_event(Event::Empty(color_element))?;
+                    writer.write_event(Event::End(BytesEnd::new("rPr")))?;
+                }
+                let mut text = BytesStart::new("t");
+                if run.text.starts_with(char::is_whitespace)
+                    || run.text.ends_with(char::is_whitespace)
+                {
+                    text.push_attribute(("xml:space", "preserve"));
+                }
+                writer.write_event(Event::Start(text))?;
+                writer.write_event(Event::Text(BytesText::new(&run.text)))?;
+                writer.write_event(Event::End(BytesEnd::new("t")))?;
+                writer.write_event(Event::End(BytesEnd::new("r")))?;
+            }
+            writer.write_event(Event::End(BytesEnd::new("is")))?;
+        }
+        XlsxCellEdit::SetFormula(formula) => {
+            writer.write_event(Event::Start(cell))?;
+            write_text_element(writer, "f", formula)?;
+        }
+        XlsxCellEdit::Clear => writer.write_event(Event::Start(cell))?,
+    }
+    writer.write_event(Event::End(BytesEnd::new("c")))?;
+    Ok(())
+}
+
+fn validate_rich_text_runs(runs: &[XlsxRichTextRun]) -> Result<(), ConvertError> {
+    if runs.is_empty() {
+        return Err(ConvertError::malformed("XLSX rich text requires at least one run"));
+    }
+    for run in runs {
+        if let Some(color) = &run.font_color
+            && (color.len() != 8 || !color.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err(ConvertError::malformed("XLSX rich-text font colour must be 8-digit ARGB"));
+        }
+    }
+    Ok(())
+}
+
+fn write_text_element(
+    writer: &mut Writer<Vec<u8>>,
+    name: &str,
+    text: &str,
+) -> Result<(), ConvertError> {
+    writer.write_event(Event::Start(BytesStart::new(name)))?;
+    writer.write_event(Event::Text(BytesText::new(text)))?;
+    writer.write_event(Event::End(BytesEnd::new(name)))?;
+    Ok(())
+}
+
+fn attribute(start: &BytesStart<'_>, name: &[u8]) -> Option<Vec<u8>> {
+    start
+        .attributes()
+        .flatten()
+        .find(|attr| attr.key.as_ref() == name)
+        .map(|attr| attr.value.into_owned())
+}
+
+fn zip_error(error: zip::result::ZipError) -> ConvertError {
+    ConvertError::malformed(format!("cannot write XLSX archive: {error}"))
+}
+
+#[cfg(test)]
+mod glinda_special_tests {
+    use super::*;
+
+    fn workbook() -> Vec<u8> {
+        xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet { name: "Glossary".into(), ..Default::default() }],
+            styles: vec![],
+        })
+        .unwrap()
+    }
+
+    fn sheet(bytes: &[u8]) -> SourceLocator {
+        crate::formats::parse_with_source(bytes, crate::Format::Excel)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .unwrap()
+            .locator
+    }
+
+    #[test]
+    fn worksheet_image_creation_has_native_drawing_media_and_preservation_evidence() {
+        let input = workbook();
+        let (output, ledger) = xlsx_set_sheet_images(
+            &input,
+            &sheet(&input),
+            &[XlsxImagePlacement {
+                row_index: 0,
+                column_index: 2,
+                bytes: b"png-payload".to_vec(),
+                extension: "png".into(),
+            }],
+        )
+        .unwrap();
+        let evidence = xlsx_package_evidence(&output).unwrap();
+        assert_eq!(evidence.drawings, vec!["xl/drawings/drawing1.xml"]);
+        assert!(evidence.parts.iter().any(|part| part == "xl/media/image1.png"));
+        assert!(
+            ledger
+                .entries
+                .iter()
+                .any(|entry| entry.part == "xl/worksheets/sheet1.xml" && !entry.byte_identical)
+        );
+        let parts = archive_parts(&output).unwrap();
+        let drawing = std::str::from_utf8(&parts["xl/drawings/drawing1.xml"]).unwrap();
+        assert!(drawing.contains("<xdr:row>1</xdr:row>"));
+        assert!(drawing.contains("<xdr:col>2</xdr:col>"));
+        let (replaced, _) = xlsx_set_sheet_images(
+            &output,
+            &sheet(&output),
+            &[XlsxImagePlacement {
+                row_index: 3,
+                column_index: 1,
+                bytes: b"replacement".to_vec(),
+                extension: "jpeg".into(),
+            }],
+        )
+        .unwrap();
+        let replaced_evidence = xlsx_package_evidence(&replaced).unwrap();
+        assert_eq!(replaced_evidence.drawings, vec!["xl/drawings/drawing1.xml"]);
+        let parts = archive_parts(&replaced).unwrap();
+        let drawing = std::str::from_utf8(&parts["xl/drawings/drawing1.xml"]).unwrap();
+        assert!(drawing.contains("<xdr:row>4</xdr:row>"));
+        assert!(!drawing.contains("<xdr:row>1</xdr:row>"));
+    }
+
+    #[test]
+    fn package_evidence_types_controls_and_vml() {
+        let input = workbook();
+        let with_vml =
+            rewrite_archive_parts(&input, &[], Some(("xl/drawings/vmlDrawing1.vml", b"vml")))
+                .unwrap();
+        let with_control =
+            rewrite_archive_parts(&with_vml, &[], Some(("xl/ctrlProps/ctrlProp1.xml", b"control")))
+                .unwrap();
+        let evidence = xlsx_package_evidence(&with_control).unwrap();
+        assert_eq!(evidence.vml_drawings, vec!["xl/drawings/vmlDrawing1.vml"]);
+        assert_eq!(evidence.control_properties, vec!["xl/ctrlProps/ctrlProp1.xml"]);
+    }
+
+    #[test]
+    fn package_comparison_proves_non_target_parts_and_reports_drift() {
+        let input = workbook();
+        let changed = rewrite_archive(&input, "xl/styles.xml", b"changed").unwrap();
+        let allowed = xlsx_compare_packages(&input, &changed, &["xl/styles.xml".into()]).unwrap();
+        assert!(allowed.passed);
+        let refused = xlsx_compare_packages(&input, &changed, &[]).unwrap();
+        assert!(!refused.passed);
+        assert_eq!(refused.mismatched_parts, vec!["xl/styles.xml"]);
+    }
+}
+
+fn xml_error(error: quick_xml::Error) -> ConvertError {
+    ConvertError::malformed(format!("cannot write XLSX XML: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{SourceMetadata, SpreadsheetSheetVisibility};
+    use crate::{Format, to_document_with_source};
+
+    fn fixture() -> Vec<u8> {
+        let parts = [
+            ("[Content_Types].xml", br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.as_slice()),
+            ("_rels/.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.as_slice()),
+            ("xl/workbook.xml", br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Locked" sheetId="4" state="veryHidden" r:id="rId1"/></sheets></workbook>"#.as_slice()),
+            ("xl/styles.xml", br#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="0.00"/></numFmts><fonts count="1"><font><name val="Aptos"/><sz val="11"/><b/><i/></font></fonts><fills count="1"><fill><patternFill patternType="solid"><fgColor rgb="FFFF0000"/></patternFill></fill></fills><borders count="1"><border><left style="thin"/></border></borders><cellXfs count="9"><xf/><xf/><xf/><xf/><xf/><xf/><xf/><xf/><xf numFmtId="164" fontId="0" fillId="0" borderId="0"><alignment horizontal="center" vertical="top" wrapText="1"/><protection locked="0" hidden="1"/></xf></cellXfs></styleSheet>"#.as_slice()),
+            ("xl/_rels/workbook.xml.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.as_slice()),
+            ("xl/worksheets/sheet1.xml", br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="7" cm="2" vm="3" ph="1"><f>1+2</f><v>3</v></c><c r="B1" s="8"/></row><row r="2"><c r="A2" s="7"><v>old</v></c><c r="B2" s="8"><f>A2</f><v>old</v></c></row></sheetData><mergeCells><mergeCell ref="A1:B1"/></mergeCells><dataValidations><dataValidation sqref="A2:B1048576"/></dataValidations><tableParts count="1"><tablePart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rIdTable"/></tableParts></worksheet>"#.as_slice()),
+            ("xl/worksheets/_rels/sheet1.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTable" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#.as_slice()),
+            ("xl/tables/table1.xml", br#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Facts" displayName="Facts" ref="A1:B2"><autoFilter ref="A1:B2"/></table>"#.as_slice()),
+            ("xl/drawings/drawing1.xml", b"drawing-exact".as_slice()),
+            ("xl/charts/chart1.xml", b"chart-exact".as_slice()),
+            ("xl/comments1.xml", b"comments-exact".as_slice()),
+            ("xl/vbaProject.bin", b"macro-exact".as_slice()),
+            ("custom/unknown.bin", b"unknown-exact".as_slice()),
+        ];
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in parts {
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn locator(bytes: &[u8], address: &str) -> SourceLocator {
+        to_document_with_source(bytes, Format::Excel)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .find(|node| node.locator.native_id.as_deref() == Some(address))
+            .unwrap()
+            .locator
+    }
+
+    #[test]
+    fn noop_is_exact_and_capabilities_are_xlsx_only() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let Some(SourceMetadata::Workbook { capabilities, .. }) = &parsed.source.nodes[0].metadata
+        else {
+            panic!()
+        };
+        assert_eq!(capabilities, &["cell.setValue", "cell.setFormula", "cell.clear"]);
+        assert!(parsed.source.nodes.iter().any(|node| matches!(
+            node.metadata,
+            Some(SourceMetadata::Sheet { visibility: SpreadsheetSheetVisibility::VeryHidden, .. })
+        )));
+        let (output, ledger) = xlsx_noop(&bytes).unwrap();
+        assert_eq!(output, bytes);
+        assert!(ledger.is_byte_identical());
+    }
+
+    #[test]
+    fn edits_preserve_style_structures_and_every_unrelated_part() {
+        let bytes = fixture();
+        for edit in [
+            XlsxCellEdit::SetValue(XlsxValue::String("approved".into())),
+            XlsxCellEdit::SetValue(XlsxValue::Number(4.5)),
+            XlsxCellEdit::SetValue(XlsxValue::Boolean(true)),
+            XlsxCellEdit::SetFormula("SUM(4,5)".into()),
+            XlsxCellEdit::Clear,
+        ] {
+            let (output, ledger) =
+                xlsx_edit_cell(&bytes, &locator(&bytes, "A1"), edit.clone()).unwrap();
+            assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 1);
+            assert_eq!(
+                ledger.entries.iter().find(|entry| !entry.byte_identical).unwrap().part,
+                "xl/worksheets/sheet1.xml"
+            );
+            let parts = archive_parts(&output).unwrap();
+            let sheet = std::str::from_utf8(&parts["xl/worksheets/sheet1.xml"]).unwrap();
+            assert!(
+                sheet.contains("r=\"A1\" s=\"7\" cm=\"2\" vm=\"3\" ph=\"1\""),
+                "native cell attributes survive: {sheet}"
+            );
+            assert!(sheet.contains("mergeCell ref=\"A1:B1\""));
+            assert!(sheet.contains("dataValidation sqref=\"A2:B1048576\""));
+            for part in [
+                "xl/drawings/drawing1.xml",
+                "xl/charts/chart1.xml",
+                "xl/comments1.xml",
+                "xl/vbaProject.bin",
+                "custom/unknown.bin",
+            ] {
+                assert_eq!(parts[part], archive_parts(&bytes).unwrap()[part]);
+            }
+            to_document_with_source(&output, Format::Excel).unwrap();
+            if matches!(edit, XlsxCellEdit::SetFormula(_)) {
+                let sheet = std::str::from_utf8(&parts["xl/worksheets/sheet1.xml"]).unwrap();
+                assert!(sheet.contains("<f>SUM(4,5)</f>"));
+                assert!(!sheet.contains("<v>3</v>"), "writer removes stale cache");
+            }
+        }
+    }
+
+    #[test]
+    fn styled_blank_is_addressable_and_non_xlsx_locators_are_refused() {
+        let bytes = fixture();
+        let blank = locator(&bytes, "B1");
+        let (output, _) = xlsx_edit_cell(
+            &bytes,
+            &blank,
+            XlsxCellEdit::SetValue(XlsxValue::String("filled".into())),
+        )
+        .unwrap();
+        assert!(
+            std::str::from_utf8(&archive_parts(&output).unwrap()["xl/worksheets/sheet1.xml"])
+                .unwrap()
+                .contains("r=\"B1\" s=\"8\"")
+        );
+        let mut wrong = blank;
+        wrong.format = "ods".into();
+        assert!(matches!(
+            xlsx_edit_cell(&bytes, &wrong, XlsxCellEdit::Clear),
+            Err(ConvertError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn sheet_addressed_write_creates_cells_and_rows_in_native_order() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let sheet = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .unwrap()
+            .locator
+            .clone();
+        assert_eq!(sheet.part, "xl/worksheets/sheet1.xml");
+        let (with_cell, _) = xlsx_edit_cell_at(
+            &bytes,
+            &sheet,
+            "C1",
+            XlsxCellEdit::SetValue(XlsxValue::String("new column".into())),
+        )
+        .unwrap();
+        let (with_row, ledger) = xlsx_edit_cell_at(
+            &with_cell,
+            &sheet,
+            "A3",
+            XlsxCellEdit::SetValue(XlsxValue::Number(7.0)),
+        )
+        .unwrap();
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 1);
+        let xml = archive_parts(&with_row).unwrap();
+        let sheet_xml = std::str::from_utf8(&xml["xl/worksheets/sheet1.xml"]).unwrap();
+        assert!(sheet_xml.contains("<c r=\"C1\" t=\"inlineStr\">"));
+        assert!(sheet_xml.contains("<row r=\"3\"><c r=\"A3\"><v>7</v></c></row>"));
+        let reopened = to_document_with_source(&with_row, Format::Excel).unwrap();
+        assert!(reopened.source.nodes.iter().any(|node| {
+            matches!(&node.metadata, Some(SourceMetadata::Cell(cell)) if cell.address == "C1" && cell.raw_value == "new column")
+        }));
+        assert!(reopened.source.nodes.iter().any(|node| {
+            matches!(&node.metadata, Some(SourceMetadata::Cell(cell)) if cell.address == "A3" && cell.raw_value == "7")
+        }));
+    }
+
+    #[test]
+    fn table_resize_changes_only_the_table_part_and_reopens() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let table = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Table)
+            .unwrap();
+        let (output, ledger) = xlsx_resize_table(&bytes, &table.locator, "A1:C20").unwrap();
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 1);
+        assert_eq!(
+            ledger.entries.iter().find(|entry| !entry.byte_identical).unwrap().part,
+            "xl/tables/table1.xml"
+        );
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        assert!(reopened.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::SpreadsheetTable { reference, .. }) if reference == "A1:C20"
+        )));
+    }
+
+    #[test]
+    fn table_growth_clones_template_styles_formulas_and_keeps_validation() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let sheet = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .unwrap();
+        let table = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Table)
+            .unwrap();
+        let (output, ledger) =
+            xlsx_ensure_table_rows(&bytes, &sheet.locator, &table.locator, 2, 4).unwrap();
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 2);
+        let parts = archive_parts(&output).unwrap();
+        let worksheet = std::str::from_utf8(&parts["xl/worksheets/sheet1.xml"]).unwrap();
+        assert!(worksheet.contains("<row r=\"5\">"));
+        assert!(worksheet.contains("r=\"A5\"></c>"), "{worksheet}");
+        assert!(worksheet.contains("r=\"B5\"><f>A2</f>"), "{worksheet}");
+        assert!(worksheet.contains("dataValidation sqref=\"A2:B1048576\""));
+        let table_xml = std::str::from_utf8(&parts["xl/tables/table1.xml"]).unwrap();
+        assert!(table_xml.contains("ref=\"A1:B5\""));
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        assert!(
+            reopened
+                .source
+                .nodes
+                .iter()
+                .any(|node| node.locator.native_id.as_deref() == Some("B5"))
+        );
+    }
+
+    #[test]
+    fn existing_sheet_rename_changes_only_workbook_identity() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let sheet = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .unwrap();
+        let (output, ledger) = xlsx_rename_sheet(&bytes, &sheet.locator, "Results").unwrap();
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 1);
+        assert_eq!(
+            ledger.entries.iter().find(|entry| !entry.byte_identical).unwrap().part,
+            "xl/workbook.xml"
+        );
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        assert!(reopened.source.nodes.iter().any(|node| matches!(&node.metadata, Some(SourceMetadata::Sheet { name, .. }) if name == "Results")));
+    }
+
+    #[test]
+    fn existing_workbook_adds_an_addressable_sheet_and_preserves_existing_parts() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let workbook = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Workbook)
+            .unwrap();
+        let (output, ledger) = xlsx_add_sheet(&bytes, &workbook.locator, "Added Results").unwrap();
+        assert!(ledger.entries.iter().any(|entry| entry.part.starts_with("xl/worksheets/sheet") && !entry.byte_identical));
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        let added = reopened.source.nodes.iter().find(|node| matches!(&node.metadata, Some(SourceMetadata::Sheet { name, .. }) if name == "Added Results")).unwrap();
+        assert!(added.locator.part.starts_with("xl/worksheets/"));
+    }
+
+    #[test]
+    fn existing_cell_style_write_retains_value_and_adds_fill_and_wrap() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let sheet = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .unwrap();
+        let (output, _) =
+            xlsx_style_cell_at(&bytes, &sheet.locator, "A2", Some("FFFFCC00"), true).unwrap();
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        let cell = reopened
+            .source
+            .nodes
+            .iter()
+            .find(|node| {
+                node.locator.part == sheet.locator.part
+                    && node.locator.native_id.as_deref() == Some("A2")
+            })
+            .unwrap();
+        let Some(SourceMetadata::Cell(cell)) = &cell.metadata else { panic!() };
+        assert_eq!(cell.raw_value, "old");
+        assert!(cell.style.as_ref().unwrap().fill.contains("FFFFCC00"));
+        assert!(cell.style.as_ref().unwrap().wrap_text);
+    }
+
+    #[test]
+    fn string_edges_keep_excel_whitespace_semantics_and_style_is_reader_evidence() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let a1 = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.native_id.as_deref() == Some("A1"))
+            .unwrap();
+        let Some(SourceMetadata::Cell(cell)) = &a1.metadata else { panic!() };
+        assert_eq!(cell.style_index, Some(7));
+        let style = cell.style.as_ref().unwrap();
+        assert_eq!(style.number_format, "builtin:0");
+
+        let (output, _) = xlsx_edit_cell(
+            &bytes,
+            &a1.locator,
+            XlsxCellEdit::SetValue(XlsxValue::String("  retained  ".into())),
+        )
+        .unwrap();
+        let parts = archive_parts(&output).unwrap();
+        let sheet = std::str::from_utf8(&parts["xl/worksheets/sheet1.xml"]).unwrap();
+        assert!(sheet.contains("<t xml:space=\"preserve\">  retained  </t>"));
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        assert!(reopened.source.nodes.iter().any(|node| {
+            matches!(
+                &node.metadata,
+                Some(SourceMetadata::Cell(cell))
+                    if cell.address == "A1" && cell.raw_value == "  retained  "
+            )
+        }));
+    }
+
+    #[test]
+    fn resolved_xlsx_style_is_retained_for_addressed_cell() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let b1 = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.native_id.as_deref() == Some("B1"))
+            .unwrap();
+        let Some(SourceMetadata::Cell(cell)) = &b1.metadata else { panic!() };
+        let style = cell.style.as_ref().unwrap();
+        assert_eq!(style.number_format, "0.00");
+        assert_eq!(style.font_name, "Aptos");
+        assert_eq!(style.font_size, Some(11.0));
+        assert!(style.bold && style.italic && style.wrap_text);
+        assert_eq!(style.horizontal_alignment, "center");
+        assert_eq!(style.vertical_alignment, "top");
+        assert_eq!(style.locked, Some(false));
+        assert_eq!(style.hidden, Some(true));
+        assert!(style.fill.contains("fgColor(rgb=FFFF0000)"));
+        assert!(style.border.contains("left(style=thin)"));
+    }
+
+    #[test]
+    fn report_builder_creates_styled_filtered_protected_multisheet_workbook() {
+        let header = XlsxBuildStyle {
+            bold: true,
+            font_color: Some("FFFFFFFF".into()),
+            fill_color: Some("FF23346E".into()),
+            wrap_text: true,
+            vertical_alignment: Some("center".into()),
+            ..Default::default()
+        };
+        let cell = |value, style| XlsxBuildCell { value: Some(value), formula: None, style };
+        let bytes = xlsx_build(&XlsxBuildWorkbook {
+            styles: vec![header],
+            sheets: vec![
+                XlsxBuildSheet {
+                    name: "Report".into(),
+                    rows: vec![
+                        vec![
+                            cell(XlsxValue::String("Name".into()), Some(0)),
+                            cell(XlsxValue::String("Value".into()), Some(0)),
+                        ],
+                        vec![
+                            cell(XlsxValue::String("Glinda 世界".into()), None),
+                            XlsxBuildCell {
+                                formula: Some("SUM(1,2)".into()),
+                                ..Default::default()
+                            },
+                        ],
+                    ],
+                    column_widths: vec![28.0, 14.0],
+                    row_heights: vec![22.0],
+                    auto_filter: Some("A1:B2".into()),
+                    protected: true,
+                    frozen_rows: 1,
+                    ..Default::default()
+                },
+                XlsxBuildSheet {
+                    name: "Evidence".into(),
+                    visibility: SpreadsheetSheetVisibility::VeryHidden,
+                    rows: vec![vec![cell(XlsxValue::Boolean(true), None)]],
+                    ..Default::default()
+                },
+            ],
+        })
+        .unwrap();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        assert!(parsed.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::Sheet { name, visibility: SpreadsheetSheetVisibility::VeryHidden, .. }) if name == "Evidence"
+        )));
+        assert!(parsed.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::Cell(cell)) if cell.address == "A2" && cell.raw_value == "Glinda 世界"
+        )));
+        assert!(parsed.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::Cell(cell)) if cell.address == "B2" && cell.formula.as_deref() == Some("SUM(1,2)")
+        )));
+        let parts = archive_parts(&bytes).unwrap();
+        let sheet = std::str::from_utf8(&parts["xl/worksheets/sheet1.xml"]).unwrap();
+        assert!(sheet.contains("<autoFilter ref=\"A1:B2\"/>"));
+        assert!(sheet.contains("<sheetProtection"));
+        assert!(sheet.contains("ySplit=\"1\""));
+        assert!(sheet.contains("width=\"28\""));
+        assert!(std::str::from_utf8(&parts["xl/styles.xml"]).unwrap().contains("FF23346E"));
+    }
+
+    #[test]
+    fn report_builder_rejects_invalid_names_and_ambiguous_cells() {
+        let invalid = XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet { name: "bad/name".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(xlsx_build(&invalid).is_err());
+        let ambiguous = XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet {
+                name: "Report".into(),
+                rows: vec![vec![XlsxBuildCell {
+                    value: Some(XlsxValue::String("literal".into())),
+                    formula: Some("1+1".into()),
+                    style: None,
+                }]],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(xlsx_build(&ambiguous).is_err());
+    }
+
+    #[test]
+    fn nested_pptx_workbook_edit_changes_only_the_embedding() {
+        let workbook = xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet {
+                name: "Chart Data".into(),
+                rows: vec![vec![XlsxBuildCell {
+                    value: Some(XlsxValue::String("old".into())),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let base = include_bytes!("../tests/fixtures/pptx/handmade-order.pptx");
+        let mut input = zip::ZipArchive::new(Cursor::new(base.as_slice())).unwrap();
+        let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for index in 0..input.len() {
+            let mut file = input.by_index(index).unwrap();
+            output.start_file(file.name(), zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::copy(&mut file, &mut output).unwrap();
+        }
+        output
+            .start_file(
+                "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        output.write_all(&workbook).unwrap();
+        let pptx = output.finish().unwrap().into_inner();
+        let parsed = crate::to_document_with_source(&pptx, crate::Format::Pptx).unwrap();
+        let embedding = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| {
+                node.locator.kind == SourceNodeKind::PackagePart
+                    && node.locator.part.starts_with("ppt/embeddings/")
+                    && node.locator.part.ends_with("Microsoft_Excel_Worksheet1.xlsx")
+            })
+            .unwrap();
+        let (changed, ledger) = pptx_edit_embedded_xlsx_cell_at(
+            &pptx,
+            &embedding.locator,
+            "Chart Data",
+            "A1",
+            XlsxCellEdit::SetValue(XlsxValue::String("new".into())),
+        )
+        .unwrap();
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 1);
+        assert_eq!(
+            ledger.entries.iter().find(|entry| !entry.byte_identical).unwrap().part,
+            "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx"
+        );
+        let parts = archive_parts(&changed).unwrap();
+        let embedded = crate::to_document_with_source(
+            &parts["ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx"],
+            crate::Format::Excel,
+        )
+        .unwrap();
+        assert!(embedded.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::Cell(cell)) if cell.address == "A1" && cell.raw_value == "new"
+        )));
+    }
+}

@@ -3,8 +3,10 @@
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
+mod backing;
 mod document;
 
+pub use backing::*;
 pub use document::*;
 
 /// Input format, named after the extension that identifies it. Container

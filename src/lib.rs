@@ -7,6 +7,11 @@
 #![warn(missing_docs)]
 
 pub mod model;
+pub mod office_create;
+pub mod office_read;
+pub mod presentation;
+pub mod presentation_analysis;
+pub mod spreadsheet;
 
 mod error;
 mod formats;
@@ -135,6 +140,156 @@ pub fn to_document(
     format: impl Into<Option<Format>>,
 ) -> Result<model::Document, ConvertError> {
     formats::parse(bytes, resolve_format(bytes, format.into())?)
+}
+
+/// Parse an in-memory document into the normalized model and retain native
+/// source identities alongside it. Formats that do not yet collect source
+/// evidence return an empty source map.
+pub fn to_document_with_source(
+    bytes: &[u8],
+    format: impl Into<Option<Format>>,
+) -> Result<model::DocumentWithSource, ConvertError> {
+    formats::parse_with_source(bytes, resolve_format(bytes, format.into())?)
+}
+
+/// Validate a DOCX package and return its bytes without reserializing it.
+pub fn docx_no_op(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_no_op(bytes)
+}
+
+/// Replace text in one simple DOCX run using a locator returned by
+/// [`to_document_with_source`]. Complex runs are refused rather than
+/// flattened.
+pub fn docx_replace_run_text(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    replacement: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_replace_run_text(bytes, locator, replacement)
+}
+
+/// Validate canonical DOCX run markers and return replacement text indexed by
+/// the native run each marker owns. Missing, duplicate, crossed, unbalanced,
+/// foreign and loose content is refused.
+pub fn docx_parse_canonical_runs(
+    marked: &str,
+    run_count: usize,
+) -> Result<Vec<(usize, String)>, ConvertError> {
+    formats::docx_parse_canonical_runs(marked, run_count)
+}
+
+/// Replace one DOCX paragraph using canonical run markers and a paragraph
+/// locator returned by [`to_document_with_source`]. The output is reopened
+/// through AnyDoc before it is returned.
+pub fn docx_replace_paragraph_marked(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    marked: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_replace_paragraph_marked(bytes, locator, marked)
+}
+
+/// Delete one DOCX paragraph using reader-produced evidence.
+pub fn docx_delete_paragraph(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_delete_paragraph(bytes, locator)
+}
+
+/// Delete an addressed DOCX heading and following body-level blocks until
+/// the next paragraph with the same heading style. The next heading remains.
+pub fn docx_delete_section(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    heading_style: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_delete_section(bytes, locator, heading_style)
+}
+
+/// Delete an addressed DOCX paragraph and following body-level blocks until
+/// an end text or boundary heading. The matching boundary remains.
+pub fn docx_delete_between(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    end_texts: &[String],
+    boundary_heading_style: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_delete_between(bytes, locator, end_texts, boundary_heading_style)
+}
+
+/// Change the existing numbering level of one DOCX paragraph. Paragraphs
+/// without `w:ilvl` are refused.
+pub fn docx_set_paragraph_level(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    level: u32,
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_set_paragraph_level(bytes, locator, level)
+}
+
+/// Clone an addressed DOCX paragraph after itself, assigning the requested
+/// unused `paraId` and replacing its text by Glinda's current rule.
+pub fn docx_insert_paragraph_after(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    para_id: &str,
+    text: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_insert_paragraph_after(bytes, locator, para_id, text)
+}
+
+/// Replace the package media bytes behind one reader-produced DOCX image
+/// locator. The drawing placement and relationship remain unchanged.
+pub fn docx_replace_image(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    replacement: &[u8],
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_replace_image(bytes, locator, replacement)
+}
+
+/// Fill the first paragraph of addressed row cells, preserving table structure.
+pub fn docx_fill_table_row_cells(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    cells: &[Option<String>],
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_fill_table_row_cells(bytes, locator, cells)
+}
+
+/// Replace a table row group with clones of its first row. Every descendant
+/// paragraph clone receives a fresh caller-supplied `paraId` in source order.
+pub fn docx_expand_table_row_group(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    member_rows: &[u32],
+    rows: &[Vec<Option<String>>],
+    para_ids: &[String],
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_expand_table_row_group(bytes, locator, member_rows, rows, para_ids)
+}
+
+/// Replace a consecutive DOCX paragraph group with clones of its first
+/// member. Each value carries a fresh caller-supplied `paraId` and text.
+pub fn docx_expand_paragraph_group(
+    bytes: &[u8],
+    members: &[model::SourceLocator],
+    values: &[(String, String)],
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_expand_paragraph_group(bytes, members, values)
+}
+
+/// Replace an addressed image-and-caption template with caller-provided
+/// image bytes and captions. Each output image and caption paragraph receives
+/// a fresh caller-supplied `paraId` in source order.
+pub fn docx_expand_image_caption_pairs(
+    bytes: &[u8],
+    caption: &model::SourceLocator,
+    items: &[(Vec<u8>, String)],
+    para_ids: &[String],
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_expand_image_caption_pairs(bytes, caption, items, para_ids)
 }
 
 fn resolve_format(bytes: &[u8], format: Option<Format>) -> Result<Format, ConvertError> {

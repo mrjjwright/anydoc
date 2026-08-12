@@ -1,5 +1,6 @@
 ---
 source: tests/snapshots.rs
+assertion_line: 69
 expression: output
 ---
 # Fixture Document
@@ -73,6 +74,10 @@ Text box:  after the box.
 ## Quote and code
 
 Value below one millionth: 0.0000004 should survive.
+
+###### Text boxes
+
+Inside the text box.
 
 [^1]: Footnote after an astral character.
 

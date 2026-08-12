@@ -9,13 +9,21 @@
 //! first record is one.
 
 use crate::error::ConvertError;
-use crate::model::{Block, Cell, Document, Inline, Table, TableKind};
+use crate::model::{
+    Block, Cell, Document, DocumentWithSource, Inline, SourceLocator, SourceMap, SourceMetadata,
+    SourceNode, SourceNodeKind, SpreadsheetCellSource, SpreadsheetValueType, Table, TableKind,
+};
 use crate::shared::header::resolve_header_rows;
 use crate::shared::text::clean_text;
 use csv::ReaderBuilder;
 use std::borrow::Cow;
 
 pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
+    Ok(parse_with_source(bytes)?.document)
+}
+
+/// Parse CSV and retain row-and-column cell evidence without workbook-only claims.
+pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertError> {
     let text = decode(bytes);
     let delimiter = sniff_delimiter(&text);
 
@@ -26,7 +34,20 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         .from_reader(text.as_bytes());
 
     let mut rows: Vec<Vec<Cell>> = Vec::new();
-    for record in reader.records() {
+    let mut source = SourceMap::default();
+    source.nodes.push(SourceNode {
+        locator: SourceLocator {
+            format: "csv".into(),
+            part: "csv".into(),
+            kind: SourceNodeKind::Workbook,
+            native_id: None,
+            native_name: None,
+            path: vec![],
+        },
+        text: None,
+        metadata: Some(SourceMetadata::Workbook { format: "csv".into(), capabilities: Vec::new() }),
+    });
+    for (row_index, record) in reader.records().enumerate() {
         let record = match record {
             Ok(r) => r,
             Err(e) => {
@@ -34,8 +55,35 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
                 continue;
             }
         };
-        let cells: Vec<Cell> =
-            record.iter().map(|f| Cell::from_inlines(vec![Inline::plain(clean_text(f))])).collect();
+        let cells: Vec<Cell> = record
+            .iter()
+            .enumerate()
+            .map(|(column_index, field)| {
+                let address = csv_address(row_index as u32, column_index as u32);
+                source.nodes.push(SourceNode {
+                    locator: SourceLocator {
+                        format: "csv".into(),
+                        part: "csv".into(),
+                        kind: SourceNodeKind::Cell,
+                        native_id: Some(address.clone()),
+                        native_name: None,
+                        path: vec![row_index as u32, column_index as u32],
+                    },
+                    text: Some(field.to_string()),
+                    metadata: Some(SourceMetadata::Cell(Box::new(SpreadsheetCellSource {
+                        address,
+                        raw_value: field.to_string(),
+                        displayed_value: field.to_string(),
+                        value_type: SpreadsheetValueType::String,
+                        formula: None,
+                        cached_value: None,
+                        style_index: None,
+                        style: None,
+                    }))),
+                });
+                Cell::from_inlines(vec![Inline::plain(clean_text(field))])
+            })
+            .collect();
         rows.push(cells);
     }
 
@@ -45,7 +93,18 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     if !table.grid.is_empty() {
         doc.blocks.push(Block::Table(table));
     }
-    Ok(doc)
+    Ok(DocumentWithSource { document: doc, source })
+}
+
+fn csv_address(row: u32, column: u32) -> String {
+    let mut number = column as u64 + 1;
+    let mut letters = String::new();
+    while number > 0 {
+        let remainder = ((number - 1) % 26) as u8;
+        letters.insert(0, char::from(b'A' + remainder));
+        number = (number - 1) / 26;
+    }
+    format!("{letters}{}", row as u64 + 1)
 }
 
 fn decode(bytes: &[u8]) -> Cow<'_, str> {
@@ -149,5 +208,26 @@ mod tests {
         }
         let doc = parse(&bytes).unwrap();
         assert!(!doc.blocks.is_empty());
+    }
+
+    #[test]
+    fn csv_provenance_is_row_and_field_only() {
+        let parsed = parse_with_source(b"name,value\nalpha,=A1\n").unwrap();
+        assert!(matches!(
+            parsed.source.nodes[0].metadata,
+            Some(SourceMetadata::Workbook { ref format, .. }) if format == "csv"
+        ));
+        assert!(!parsed.source.nodes.iter().any(|node| node.locator.kind == SourceNodeKind::Sheet));
+        let b2 = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.native_id.as_deref() == Some("B2"))
+            .unwrap();
+        let Some(SourceMetadata::Cell(cell)) = &b2.metadata else { panic!() };
+        assert_eq!(cell.raw_value, "=A1");
+        assert_eq!(cell.value_type, SpreadsheetValueType::String);
+        assert_eq!(cell.formula, None, "CSV text is not promoted to a workbook formula");
+        assert_eq!(cell.cached_value, None);
     }
 }

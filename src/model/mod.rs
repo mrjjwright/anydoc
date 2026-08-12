@@ -10,6 +10,7 @@ mod block;
 mod inline;
 mod link;
 mod list;
+mod source;
 mod style;
 mod table;
 
@@ -18,6 +19,13 @@ pub use block::Block;
 pub use inline::{Inline, inlines_are_empty, inlines_to_plain_text};
 pub use link::{AnchorId, ImageSource, LinkTarget};
 pub use list::{List, ListItem, MarkerKind};
+pub use source::{
+    DocumentWithSource, NativeAttribute, NativeElement, NativeNode, NormalizedTextRange,
+    NormalizedTextRole, PptxShapeSource, PptxTransform, ProjectionOrigin, SourceLocator,
+    SourceLoss, SourceLossKind, SourceMap, SourceMetadata, SourceNode, SourceNodeKind,
+    SpreadsheetCellSource, SpreadsheetCellStyle, SpreadsheetColumnSource, SpreadsheetRowSource,
+    SpreadsheetSheetVisibility, SpreadsheetValueType, SyntheticTextKind, TextProjection,
+};
 pub use style::Style;
 pub use table::{Cell, CellSlot, Table, TableKind};
 

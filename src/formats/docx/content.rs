@@ -4,7 +4,10 @@ use crate::error::ConvertError;
 use crate::formats::docx::numbering::{Counters, Numbering};
 use crate::formats::docx::styles::{Styles, on_off, rpr_delta};
 use crate::model::{
-    Block, Cell, GridBuilder, ImageSource, Inline, LinkTarget, Style, TableKind, inlines_are_empty,
+    Block, Cell, GridBuilder, ImageSource, Inline, LinkTarget, NativeAttribute, NativeElement,
+    NativeNode, NormalizedTextRange, NormalizedTextRole, ProjectionOrigin, SourceLocator,
+    SourceLoss, SourceLossKind, SourceMap, SourceMetadata, SourceNode, SourceNodeKind, Style,
+    SyntheticTextKind, TableKind, TextProjection, inlines_are_empty,
 };
 use crate::package::Package;
 use crate::package::relationships::{RelTarget, Relationships, TargetMode, rel_target_bytes};
@@ -44,6 +47,7 @@ pub(super) struct Ctx<'a, 'b> {
     pub numbering: &'b Numbering,
     pub counters: &'b RefCell<Counters>,
     pub assets: &'b RefCell<AssetSink>,
+    pub source: &'b RefCell<DocxSource>,
 }
 
 impl<'a, 'b> Ctx<'a, 'b> {
@@ -58,6 +62,7 @@ impl<'a, 'b> Ctx<'a, 'b> {
             numbering: self.numbering,
             counters: self.counters,
             assets: self.assets,
+            source: self.source,
         }
     }
 
@@ -80,6 +85,214 @@ impl<'a, 'b> Ctx<'a, 'b> {
     /// Pick the branch of an `mc:AlternateContent` to process.
     fn alternate_branch<'e>(&self, alt: &'e Element) -> Option<&'e Element> {
         crate::shared::mc::alternate_branch(alt, SUPPORTED_NS)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DocxSource {
+    pub map: SourceMap,
+    next_paragraph: HashMap<String, u32>,
+    next_run: HashMap<(String, u32), u32>,
+    next_table: HashMap<String, u32>,
+    next_image: HashMap<(String, u32), u32>,
+    content_offset: HashMap<(String, u32), u32>,
+}
+
+impl DocxSource {
+    pub(super) fn native(
+        &mut self,
+        part: &str,
+        kind: SourceNodeKind,
+        native_id: Option<String>,
+        path: Vec<u32>,
+        element: NativeElement,
+    ) {
+        self.map.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "docx".into(),
+                part: part.into(),
+                kind,
+                native_id,
+                native_name: None,
+                path,
+            },
+            text: None,
+            metadata: Some(SourceMetadata::DocxNative { element }),
+        });
+    }
+
+    pub(super) fn package_loss(&mut self, part: &str, kind: SourceLossKind, feature: &str) {
+        self.map.losses.push(SourceLoss {
+            owner: Some(SourceLocator {
+                format: "docx".into(),
+                part: part.into(),
+                kind: SourceNodeKind::PackagePart,
+                native_id: None,
+                native_name: None,
+                path: Vec::new(),
+            }),
+            kind,
+            feature: feature.into(),
+        });
+    }
+    fn paragraph(
+        &mut self,
+        part: &str,
+        native_id: Option<String>,
+        properties: Option<NativeElement>,
+    ) -> SourceLocator {
+        let ordinal = self.next_paragraph.entry(part.to_string()).or_default();
+        let locator = SourceLocator {
+            format: "docx".into(),
+            part: part.to_string(),
+            kind: SourceNodeKind::Paragraph,
+            native_id,
+            native_name: None,
+            path: vec![*ordinal],
+        };
+        *ordinal += 1;
+        self.map.nodes.push(SourceNode {
+            locator: locator.clone(),
+            text: None,
+            metadata: Some(SourceMetadata::DocxParagraph { properties }),
+        });
+        locator
+    }
+
+    fn run(
+        &mut self,
+        paragraph: &SourceLocator,
+        text: String,
+        properties: Option<NativeElement>,
+    ) -> SourceLocator {
+        let paragraph_ordinal = paragraph.path[0];
+        let key = (paragraph.part.clone(), paragraph_ordinal);
+        let ordinal = self.next_run.entry(key).or_default();
+        let locator = SourceLocator {
+            format: "docx".into(),
+            part: paragraph.part.clone(),
+            kind: SourceNodeKind::Run,
+            native_id: None,
+            native_name: None,
+            path: vec![paragraph_ordinal, *ordinal],
+        };
+        *ordinal += 1;
+        self.map.nodes.push(SourceNode {
+            locator: locator.clone(),
+            text: Some(text),
+            metadata: Some(SourceMetadata::DocxRun { properties }),
+        });
+        locator
+    }
+
+    fn loss(&mut self, owner: &SourceLocator, kind: SourceLossKind, feature: &str) {
+        self.map.losses.push(SourceLoss {
+            owner: Some(owner.clone()),
+            kind,
+            feature: feature.to_string(),
+        });
+    }
+
+    fn table(&mut self, part: &str) -> SourceLocator {
+        let ordinal = self.next_table.entry(part.to_string()).or_default();
+        let locator = SourceLocator {
+            format: "docx".into(),
+            part: part.to_string(),
+            kind: SourceNodeKind::Table,
+            native_id: None,
+            native_name: None,
+            path: vec![*ordinal],
+        };
+        *ordinal += 1;
+        self.map.nodes.push(SourceNode { locator: locator.clone(), text: None, metadata: None });
+        locator
+    }
+
+    fn table_child(&mut self, table: &SourceLocator, kind: SourceNodeKind, path: Vec<u32>) {
+        self.map.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "docx".into(),
+                part: table.part.clone(),
+                kind,
+                native_id: None,
+                native_name: None,
+                path,
+            },
+            text: None,
+            metadata: None,
+        });
+    }
+
+    fn image(
+        &mut self,
+        paragraph: &SourceLocator,
+        relationship_id: &str,
+        media_part: Option<String>,
+    ) {
+        let key = (paragraph.part.clone(), paragraph.path[0]);
+        let ordinal = self.next_image.entry(key).or_default();
+        self.map.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "docx".into(),
+                part: paragraph.part.clone(),
+                kind: SourceNodeKind::Image,
+                native_id: Some(relationship_id.to_string()),
+                native_name: None,
+                path: vec![paragraph.path[0], *ordinal],
+            },
+            text: None,
+            metadata: Some(SourceMetadata::DocxImage {
+                relationship_id: relationship_id.to_string(),
+                media_part,
+            }),
+        });
+        *ordinal += 1;
+    }
+
+    fn direct_text(&mut self, paragraph: &SourceLocator, source: SourceLocator, text: &str) {
+        let key = (paragraph.part.clone(), paragraph.path[0]);
+        let start = self.content_offset.entry(key).or_default();
+        let end = *start + text.len() as u32;
+        self.map.projections.push(TextProjection {
+            target: NormalizedTextRange {
+                paragraph: paragraph.clone(),
+                role: NormalizedTextRole::Content,
+                start: *start,
+                end,
+            },
+            origin: ProjectionOrigin::Direct { source },
+        });
+        *start = end;
+    }
+
+    fn advance_unmapped(&mut self, paragraph: &SourceLocator, bytes: u32) {
+        let key = (paragraph.part.clone(), paragraph.path[0]);
+        *self.content_offset.entry(key).or_default() += bytes;
+    }
+
+    fn synthetic(
+        &mut self,
+        paragraph: &SourceLocator,
+        role: NormalizedTextRole,
+        text: &str,
+        kind: SyntheticTextKind,
+    ) {
+        let start = match role {
+            NormalizedTextRole::Content => {
+                let key = (paragraph.part.clone(), paragraph.path[0]);
+                *self.content_offset.entry(key).or_default()
+            }
+            NormalizedTextRole::ListLabel => 0,
+        };
+        let end = start + text.len() as u32;
+        self.map.projections.push(TextProjection {
+            target: NormalizedTextRange { paragraph: paragraph.clone(), role, start, end },
+            origin: ProjectionOrigin::Synthetic { kind },
+        });
+        if role == NormalizedTextRole::Content {
+            let key = (paragraph.part.clone(), paragraph.path[0]);
+            self.content_offset.insert(key, end);
+        }
     }
 }
 
@@ -166,7 +379,32 @@ fn collect_blocks(
                 }
             }
             "customXml" => collect_blocks(child, ctx, blocks, runs)?,
-            _ => {}
+            "sectPr" => {}
+            _ => {
+                let index = ctx
+                    .source
+                    .borrow()
+                    .map
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        node.locator.part == ctx.base_part
+                            && node.locator.kind == SourceNodeKind::Unknown
+                    })
+                    .count() as u32;
+                ctx.source.borrow_mut().native(
+                    &ctx.base_part,
+                    SourceNodeKind::Unknown,
+                    None,
+                    vec![index],
+                    native_element(child),
+                );
+                ctx.source.borrow_mut().package_loss(
+                    &ctx.base_part,
+                    SourceLossKind::Skipped,
+                    &format!("w:{}", child.local),
+                );
+            }
         }
     }
     Ok(())
@@ -226,6 +464,11 @@ fn emit_paragraph(kind: ParaKind, pieces: Vec<Piece>, blocks: &mut Vec<Block>, r
 
 fn parse_paragraph(p: &Element, ctx: &Ctx) -> Result<(ParaKind, Vec<Piece>), ConvertError> {
     let ppr = p.find(ns::W, "pPr");
+    let paragraph_locator = ctx.source.borrow_mut().paragraph(
+        &ctx.base_part,
+        p.attr_qualified(ns::W14, "paraId").map(str::to_string),
+        ppr.map(native_element),
+    );
     let pstyle_id = ppr.and_then(|pr| pr.find(ns::W, "pStyle")).and_then(|e| e.attr(ns::W, "val"));
 
     // Direct paragraph properties overlay the style chain: an explicit
@@ -276,7 +519,26 @@ fn parse_paragraph(p: &Element, ctx: &Ctx) -> Result<(ParaKind, Vec<Piece>), Con
         },
     };
 
-    let mut walker = InlineWalker::new(ctx, paragraph_level);
+    match &kind {
+        ParaKind::Heading { label: Some(label), .. } => ctx.source.borrow_mut().synthetic(
+            &paragraph_locator,
+            NormalizedTextRole::Content,
+            label,
+            SyntheticTextKind::HeadingNumber,
+        ),
+        ParaKind::ListItem { key, number, label, .. } => {
+            let resolved = label.clone().unwrap_or_else(|| key.marker.label(*number));
+            ctx.source.borrow_mut().synthetic(
+                &paragraph_locator,
+                NormalizedTextRole::ListLabel,
+                &resolved,
+                SyntheticTextKind::ListLabel,
+            )
+        }
+        _ => {}
+    }
+
+    let mut walker = InlineWalker::new(ctx, paragraph_level, paragraph_locator);
     walker.walk(p)?;
     Ok((kind, walker.finish()))
 }
@@ -346,14 +608,51 @@ struct InlineWalker<'a, 'b, 'e> {
     pieces: Vec<Piece>,
     current: Vec<Inline>,
     fields: Vec<FieldFrame>,
+    paragraph: SourceLocator,
+    mapping_enabled: bool,
 }
 
 impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
-    fn new(ctx: &'e Ctx<'a, 'b>, base: Style) -> Self {
-        InlineWalker { ctx, base, pieces: Vec::new(), current: Vec::new(), fields: Vec::new() }
+    fn new(ctx: &'e Ctx<'a, 'b>, base: Style, paragraph: SourceLocator) -> Self {
+        InlineWalker {
+            ctx,
+            base,
+            pieces: Vec::new(),
+            current: Vec::new(),
+            fields: Vec::new(),
+            paragraph,
+            mapping_enabled: true,
+        }
     }
 
-    fn push(&mut self, inline: Inline) {
+    fn push_unmapped(&mut self, inline: Inline) {
+        match self.fields.last_mut() {
+            Some(f) if f.in_result => f.inlines.push(inline),
+            Some(_) => {}
+            None => {
+                let bytes = normalized_inline_bytes(&inline);
+                self.ctx.source.borrow_mut().advance_unmapped(&self.paragraph, bytes);
+                self.current.push(inline);
+            }
+        }
+    }
+
+    fn push_direct(&mut self, inline: Inline, source: &SourceLocator) {
+        match self.fields.last_mut() {
+            Some(f) if f.in_result => f.inlines.push(inline),
+            Some(_) => {}
+            None if self.mapping_enabled => {
+                let text = normalized_inline_text(&inline);
+                self.ctx.source.borrow_mut().direct_text(&self.paragraph, source.clone(), &text);
+                self.current.push(inline);
+            }
+            None => self.current.push(inline),
+        }
+    }
+
+    /// Content already accounted for by a nested walker, such as hyperlink
+    /// children. Wrapping it must not advance the paragraph stream twice.
+    fn push_projected(&mut self, inline: Inline) {
         match self.fields.last_mut() {
             Some(f) if f.in_result => f.inlines.push(inline),
             Some(_) => {}
@@ -388,23 +687,30 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                 "r" => self.walk_run(child)?,
                 "hyperlink" => {
                     let target = self.hyperlink_link_target(child);
-                    let mut inner = InlineWalker::new(self.ctx, self.base);
+                    let mut inner = InlineWalker::new(self.ctx, self.base, self.paragraph.clone());
+                    inner.mapping_enabled = self.mapping_enabled && self.fields.is_empty();
                     inner.walk(child)?;
                     let (content, attachments) = split_pieces(inner.finish());
                     if let Some(target) = target {
                         // An empty label still keeps a resolved target: the
                         // renderer shows the URL as the link text.
-                        self.push(Inline::Link { content, target });
+                        self.push_projected(Inline::Link { content, target });
                     } else {
                         for inline in content {
-                            self.push(inline);
+                            self.push_projected(inline);
                         }
                     }
                     self.push_blocks(attachments);
                 }
                 "fldSimple" => {
+                    self.ctx.source.borrow_mut().loss(
+                        &self.paragraph,
+                        SourceLossKind::Flattened,
+                        "w:fldSimple",
+                    );
                     let instr = child.attr(ns::W, "instr").unwrap_or("").to_string();
-                    let mut inner = InlineWalker::new(self.ctx, self.base);
+                    let mut inner = InlineWalker::new(self.ctx, self.base, self.paragraph.clone());
+                    inner.mapping_enabled = false;
                     inner.walk(child)?;
                     let (content, attachments) = split_pieces(inner.finish());
                     self.push_field_result(&instr, content);
@@ -414,18 +720,47 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                     if let Some(name) = child.attr(ns::W, "name")
                         && name != "_GoBack"
                     {
-                        self.push(Inline::Anchor(name.to_string()));
+                        self.push_unmapped(Inline::Anchor(name.to_string()));
                     }
                 }
                 "sdt" => {
+                    self.ctx.source.borrow_mut().loss(
+                        &self.paragraph,
+                        SourceLossKind::Flattened,
+                        "w:sdt",
+                    );
                     if let Some(content) = child.find(ns::W, "sdtContent") {
                         self.walk(content)?;
                     }
                 }
                 // `moveTo` is moved-in text — part of the final document;
                 // `customXml` wraps ordinary run content.
-                "smartTag" | "ins" | "bdo" | "dir" | "moveTo" | "customXml" => self.walk(child)?,
-                _ => {}
+                "smartTag" | "bdo" | "dir" | "customXml" => self.walk(child)?,
+                "ins" | "moveTo" => {
+                    self.ctx.source.borrow_mut().loss(
+                        &self.paragraph,
+                        SourceLossKind::Flattened,
+                        &format!("w:{}", child.local),
+                    );
+                    self.walk(child)?;
+                }
+                "del" | "moveFrom" => self.ctx.source.borrow_mut().loss(
+                    &self.paragraph,
+                    SourceLossKind::Skipped,
+                    &format!("w:{}", child.local),
+                ),
+                "commentRangeStart" | "commentRangeEnd" | "commentReference" => {
+                    self.ctx.source.borrow_mut().loss(
+                        &self.paragraph,
+                        SourceLossKind::Skipped,
+                        &format!("w:{}", child.local),
+                    );
+                }
+                _ => self.ctx.source.borrow_mut().loss(
+                    &self.paragraph,
+                    SourceLossKind::Skipped,
+                    &format!("w:{}", child.local),
+                ),
             }
         }
         Ok(())
@@ -444,6 +779,11 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
     }
 
     fn walk_run(&mut self, run: &Element) -> Result<(), ConvertError> {
+        let source = self.ctx.source.borrow_mut().run(
+            &self.paragraph,
+            native_run_text(run),
+            run.find(ns::W, "rPr").map(native_element),
+        );
         let style = match run.find(ns::W, "rPr") {
             Some(rpr) => {
                 // Character-style chain: another toggle layer over the
@@ -458,14 +798,19 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
             }
             None => self.base,
         };
-        self.walk_run_content(run, style)
+        self.walk_run_content(run, style, &source)
     }
 
-    fn walk_run_content(&mut self, run: &Element, style: Style) -> Result<(), ConvertError> {
+    fn walk_run_content(
+        &mut self,
+        run: &Element,
+        style: Style,
+        source: &SourceLocator,
+    ) -> Result<(), ConvertError> {
         for child in run.child_elems() {
             if child.is(ns::MC, "AlternateContent") {
                 if let Some(branch) = self.ctx.alternate_branch(child) {
-                    self.walk_run_content(branch, style)?;
+                    self.walk_run_content(branch, style, source)?;
                 }
                 continue;
             }
@@ -490,24 +835,26 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                         raw.trim_matches(is_xml_space)
                     });
                     if !text.is_empty() {
-                        self.push(Inline::Text { text, style });
+                        self.push_direct(Inline::Text { text, style }, source);
                     }
                 }
-                "tab" | "ptab" => self.push(Inline::Text { text: " ".into(), style: Style::PLAIN }),
+                "tab" | "ptab" => {
+                    self.push_direct(Inline::Text { text: " ".into(), style: Style::PLAIN }, source)
+                }
                 // Markdown has no pages or columns, but every w:br still
                 // separates the runs around it: dropping a page break
                 // outright would join the words on either side. One left at
                 // the end of a paragraph is trimmed when the block renders.
-                "br" => self.push(Inline::LineBreak),
-                "cr" => self.push(Inline::LineBreak),
+                "br" => self.push_direct(Inline::LineBreak, source),
+                "cr" => self.push_direct(Inline::LineBreak, source),
                 "footnoteReference" => {
                     if let Some(id) = child.attr(ns::W, "id") {
-                        self.push(Inline::NoteRef(format!("fn{id}")));
+                        self.push_unmapped(Inline::NoteRef(format!("fn{id}")));
                     }
                 }
                 "endnoteReference" => {
                     if let Some(id) = child.attr(ns::W, "id") {
-                        self.push(Inline::NoteRef(format!("en{id}")));
+                        self.push_unmapped(Inline::NoteRef(format!("en{id}")));
                     }
                 }
                 "drawing" | "pict" | "object" => self.walk_drawing(child)?,
@@ -593,7 +940,10 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                 },
                 None => None,
             };
-            self.push(Inline::Image { alt, source: source.unwrap_or(ImageSource::Unavailable) });
+            self.push_unmapped(Inline::Image {
+                alt,
+                source: source.unwrap_or(ImageSource::Unavailable),
+            });
             return Ok(());
         }
 
@@ -608,6 +958,13 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                     .and_then(|i| i.attr_qualified(ns::R, "id"))
             });
         if let Some(rel_id) = image_rel {
+            let media_part = self.ctx.rels.get(rel_id).and_then(|rel| {
+                (rel.mode == TargetMode::Internal)
+                    .then(|| crate::package::path::resolve(&self.ctx.base_part, &rel.target).ok())
+                    .flatten()
+                    .map(|target| target.path)
+            });
+            self.ctx.source.borrow_mut().image(&self.paragraph, rel_id, media_part);
             // External-mode targets (`r:link`) become external image
             // sources; embedded targets are retained as assets.
             let source = crate::shared::assets::rel_image_source(
@@ -618,10 +975,13 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                 rel_id,
             )?;
             match source {
-                Some(source) => self.push(Inline::Image { alt: descr, source }),
+                Some(source) => self.push_unmapped(Inline::Image { alt: descr, source }),
                 None => {
                     if !descr.trim().is_empty() {
-                        self.push(Inline::Image { alt: descr, source: ImageSource::Unavailable });
+                        self.push_unmapped(Inline::Image {
+                            alt: descr,
+                            source: ImageSource::Unavailable,
+                        });
                     }
                 }
             }
@@ -629,7 +989,7 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
         }
 
         if !descr.trim().is_empty() {
-            self.push(Inline::Image { alt: descr, source: ImageSource::Unavailable });
+            self.push_unmapped(Inline::Image { alt: descr, source: ImageSource::Unavailable });
         }
         Ok(())
     }
@@ -666,14 +1026,14 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
 
     fn push_field_result(&mut self, instr: &str, content: Vec<Inline>) {
         for inline in field_result(instr, content) {
-            self.push(inline);
+            self.push_unmapped(inline);
         }
     }
 
     fn finish(mut self) -> Vec<Piece> {
         while let Some(frame) = self.fields.pop() {
             for inline in frame.inlines {
-                self.push(inline);
+                self.push_unmapped(inline);
             }
         }
         if !self.current.is_empty() {
@@ -681,6 +1041,64 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
         }
         self.pieces
     }
+}
+
+fn normalized_inline_bytes(inline: &Inline) -> u32 {
+    match inline {
+        Inline::Text { text, .. } => text.len() as u32,
+        Inline::Link { content, .. } => content.iter().map(normalized_inline_bytes).sum(),
+        Inline::Image { alt, .. } => alt.len() as u32,
+        Inline::LineBreak => 1,
+        Inline::Anchor(_) | Inline::NoteRef(_) => 0,
+    }
+}
+
+pub(super) fn native_element(element: &Element) -> NativeElement {
+    NativeElement {
+        namespace: element.ns.as_deref().map(str::to_string),
+        name: element.local.clone(),
+        attributes: element
+            .attrs
+            .iter()
+            .map(|attribute| NativeAttribute {
+                namespace: attribute.ns.as_deref().map(str::to_string),
+                name: attribute.local.clone(),
+                value: attribute.value.clone(),
+            })
+            .collect(),
+        children: element
+            .children
+            .iter()
+            .map(|child| match child {
+                crate::package::xml::Node::Elem(element) => {
+                    NativeNode::Element(native_element(element))
+                }
+                crate::package::xml::Node::Text(text) => NativeNode::Text(text.clone()),
+            })
+            .collect(),
+    }
+}
+
+fn normalized_inline_text(inline: &Inline) -> String {
+    match inline {
+        Inline::Text { text, .. } => text.clone(),
+        Inline::LineBreak => "\n".into(),
+        _ => unreachable!("only direct text and breaks receive direct projections"),
+    }
+}
+
+fn native_run_text(run: &Element) -> String {
+    let mut text = String::new();
+    for child in run.child_elems() {
+        if child.is(ns::W, "t") || child.is(ns::W, "instrText") {
+            text.push_str(&child.text());
+        } else if child.is(ns::W, "tab") || child.is(ns::W, "ptab") {
+            text.push('\t');
+        } else if child.is(ns::W, "br") || child.is(ns::W, "cr") {
+            text.push('\n');
+        }
+    }
+    text
 }
 
 fn split_pieces(pieces: Vec<Piece>) -> (Vec<Inline>, Vec<Block>) {
@@ -753,6 +1171,21 @@ fn grid_filler(trpr: Option<&Element>, name: &str) -> usize {
 }
 
 pub(super) fn parse_table(tbl: &Element, ctx: &Ctx) -> Result<Vec<Block>, ConvertError> {
+    let table_locator = ctx.source.borrow_mut().table(&ctx.base_part);
+    for (row_index, row) in tbl.find_all(ns::W, "tr").enumerate() {
+        ctx.source.borrow_mut().table_child(
+            &table_locator,
+            SourceNodeKind::Row,
+            vec![table_locator.path[0], row_index as u32],
+        );
+        for (cell_index, _) in row.find_all(ns::W, "tc").enumerate() {
+            ctx.source.borrow_mut().table_child(
+                &table_locator,
+                SourceNodeKind::TableCell,
+                vec![table_locator.path[0], row_index as u32, cell_index as u32],
+            );
+        }
+    }
     // Collect the raw cell matrix first so vertical merges can be resolved
     // into row spans before the grid is built. gridBefore/gridAfter filler
     // materializes as empty cells so every cell keeps its grid column.

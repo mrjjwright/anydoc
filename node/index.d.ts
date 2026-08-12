@@ -19,6 +19,13 @@ export type ConvertErrorCode =
   /** The file could not be read, from `toMarkdown` only. */
   | 'io'
 /**
+ * Apply edits in the supplied order. A structural edit must be the final edit:
+ * it can invalidate source-order paths, so accepting a later locator would be
+ * pretending stale evidence was safe.
+ */
+export declare function applyEdits(bytes: Uint8Array, edits: Array<BatchEdit>): WriteResult
+
+/**
  * An embedded binary asset (image, object payload). Bytes are always
  * retained, so a document stays self-contained.
  */
@@ -30,6 +37,39 @@ export interface Asset {
   /** Package part or stream the asset came from, for provenance. */
   originPart: string
   data: Buffer
+}
+
+/**
+ * One edit in an ordered transaction. `operation` selects the fields used.
+ * Locators must be copied unchanged from source evidence.
+ */
+export interface BatchEdit {
+  operation: string
+  locator?: SourceLocator
+  locators?: Array<SourceLocator>
+  text?: string
+  lines?: Array<string>
+  level?: number
+  hidden?: boolean
+  replacement?: Uint8Array
+  latin?: string
+  eastAsian?: string
+  percent?: number
+  paraId?: string
+  newSlideId?: string
+  newSlideNumber?: number
+  number?: number
+  boolean?: boolean
+  cells?: Array<string | undefined | null>
+  memberRows?: Array<number>
+  rows?: Array<OptionalTextRow>
+  values?: Array<ParagraphValue>
+  items?: Array<ImageCaptionItem>
+  endTexts?: Array<string>
+  headingStyle?: string
+  paraIds?: Array<string>
+  address?: string
+  reference?: string
 }
 
 export interface Block {
@@ -91,6 +131,67 @@ export interface Document {
   assets: Array<Asset>
 }
 
+export interface DocumentWithSource {
+  document: Document
+  nodes: Array<SourceNode>
+  projections: Array<TextProjection>
+  losses: Array<SourceLoss>
+}
+
+/** Create the DOCX family Glinda builds from scratch. */
+export declare function docxCreate(blocks: Array<DocxCreateBlock>): Uint8Array
+
+export interface DocxCreateBlock {
+  /** paragraph, heading, table, or styledTable. */
+  kind: string
+  text?: string
+  level?: number
+  rows?: Array<Array<string>>
+  widths?: Array<number>
+  headerFill?: string
+}
+
+export interface DocxCreateOptions {
+  blocks: Array<DocxCreateBlock>
+  title: string
+  author: string
+  createdAt: string
+}
+
+/**
+ * Create a DOCX whose paragraphs retain the page coordinates in Glinda's
+ * positioned PDF text dump.
+ */
+export declare function docxCreatePositionedDump(dump: string): Uint8Array
+
+export declare function docxCreateWithProperties(options: DocxCreateOptions): Uint8Array
+
+export declare function docxDeleteBetween(bytes: Uint8Array, locator: SourceLocator, endTexts: Array<string>, boundaryHeadingStyle: string): Uint8Array
+
+export declare function docxDeleteParagraph(bytes: Uint8Array, locator: SourceLocator): Uint8Array
+
+export declare function docxDeleteSection(bytes: Uint8Array, locator: SourceLocator, headingStyle: string): Uint8Array
+
+export declare function docxExpandImageCaptionPairs(bytes: Uint8Array, caption: SourceLocator, items: Array<ImageCaptionItem>, paraIds: Array<string>): Uint8Array
+
+export declare function docxExpandParagraphGroup(bytes: Uint8Array, members: Array<SourceLocator>, values: Array<ParagraphValue>): Uint8Array
+
+export declare function docxExpandTableRowGroup(bytes: Uint8Array, locator: SourceLocator, memberRows: Array<number>, rows: Array<OptionalTextRow>, paraIds: Array<string>): Uint8Array
+
+export declare function docxFillTableRowCells(bytes: Uint8Array, locator: SourceLocator, cells: Array<string | undefined | null>): Uint8Array
+
+export declare function docxInsertParagraphAfter(bytes: Uint8Array, locator: SourceLocator, paraId: string, text: string): Uint8Array
+
+export declare function docxNoop(bytes: Uint8Array): Uint8Array
+
+export declare function docxReplaceImage(bytes: Uint8Array, locator: SourceLocator, replacement: Uint8Array): Uint8Array
+
+export declare function docxReplaceParagraphMarked(bytes: Uint8Array, locator: SourceLocator, text: string): Uint8Array
+
+export declare function docxReplaceRunText(bytes: Uint8Array, locator: SourceLocator, text: string): Uint8Array
+
+export declare function docxSetParagraphLevel(bytes: Uint8Array, locator: SourceLocator, level: number): Uint8Array
+
 /**
  * Input format, named after the extension that identifies it. Container
  * variants that share a parser (`.docm`, `.xlsm`, `.ppsx`, ...) map onto
@@ -129,6 +230,11 @@ export declare function formatFromExtension(extension: string): Format | null
 
 /** The format a path's extension names. */
 export declare function formatFromPath(path: string): Format | null
+
+export interface ImageCaptionItem {
+  image: Uint8Array
+  caption: string
+}
 
 export interface ImageSource {
   kind: ImageSourceKind
@@ -224,6 +330,25 @@ export declare const enum MarkerKind {
   upperRoman = 'upperRoman'
 }
 
+export interface NativeXmlAttribute {
+  namespace?: string
+  name: string
+  value: string
+}
+
+/**
+ * One entry in a lossless pre-order representation of a native XML tree.
+ * `depth` reconstructs parentage and array order preserves mixed content.
+ */
+export interface NativeXmlNode {
+  kind: string
+  depth: number
+  namespace?: string
+  name?: string
+  attributes: Array<NativeXmlAttribute>
+  text?: string
+}
+
 export interface Note {
   id: string
   kind: NoteKind
@@ -233,6 +358,285 @@ export interface Note {
 export declare const enum NoteKind {
   footnote = 'footnote',
   endnote = 'endnote'
+}
+
+export interface OptionalTextRow {
+  cells: Array<string | undefined | null>
+}
+
+export interface ParagraphValue {
+  paraId: string
+  text: string
+}
+
+/** Read addressable strings from chart rich text and string caches. */
+export declare function pptxChartText(bytes: Uint8Array): Array<PptxChartText>
+
+export interface PptxChartText {
+  locator: SourceLocator
+  kind: string
+  value: string
+}
+
+export declare function pptxClearCharacterSpacing(bytes: Uint8Array, locator: SourceLocator): WriteResult
+
+export declare function pptxCompactSlidePartNames(bytes: Uint8Array): WriteResult
+
+/** Compare 2 PowerPoint byte streams and return typed slide-level evidence. */
+export declare function pptxCompare(original: Uint8Array, revised: Uint8Array, originalFileName: string, revisedFileName: string): PptxComparison
+
+export interface PptxComparison {
+  originalFileName: string
+  revisedFileName: string
+  originalSlideCount: number
+  revisedSlideCount: number
+  comparedSlideCount: number
+  addedSlides: number
+  removedSlides: number
+  changedSlides: number
+  changeCount: number
+  slides: Array<PptxSlideDiff>
+}
+
+/** Create one full-slide PNG picture per input image. */
+export declare function pptxCreateImageDeck(pngSlides: Array<Uint8Array>, widthEmu: number, heightEmu: number): Uint8Array
+
+export declare function pptxDeleteShape(bytes: Uint8Array, locator: SourceLocator): WriteResult
+
+export declare function pptxDuplicateSlide(bytes: Uint8Array, locator: SourceLocator, newSlideId: string, newSlideNumber: number): WriteResult
+
+export declare function pptxExpandShapeGeometry(bytes: Uint8Array, locator: SourceLocator, percent: number): WriteResult
+
+export declare function pptxImportSlide(bytes: Uint8Array, sourceBytes: Uint8Array, sourceSlide: SourceLocator): WriteResult
+
+export declare function pptxNoop(bytes: Uint8Array): WriteResult
+
+/** Compute the typed PowerPoint production measurements Glinda consumes. */
+export declare function pptxProductionMetrics(bytes: Uint8Array, fileName: string): PptxProductionMetrics
+
+export interface PptxProductionMetrics {
+  fileName: string
+  totalSlides: number
+  hiddenSlides: number
+  slideWordCount: number
+  notesWordCount: number
+  totalWordCount: number
+  textBoxCount: number
+  tableCount: number
+  chartCount: number
+  imageCount: number
+  uniqueFonts: Array<string>
+  nonThemeFonts: Array<string>
+  animationsPresent: boolean
+  hyperlinkCount: number
+  interactivePresent: boolean
+  videoCount: number
+  audioCount: number
+  mediaCount: number
+  transitionCount: number
+  slideWidthEmu: number
+  slideHeightEmu: number
+  aspectRatio: number
+  smallFontRunCount: number
+  denseSlideCount: number
+  slides: Array<PptxSlideProductionMetrics>
+}
+
+export declare function pptxRemoveSlide(bytes: Uint8Array, slide: SourceLocator): WriteResult
+
+export declare function pptxReorderSlide(bytes: Uint8Array, fromPosition: number, toPosition: number): WriteResult
+
+export declare function pptxReplaceChartText(bytes: Uint8Array, locator: SourceLocator, value: string): WriteResult
+
+export declare function pptxReplaceImage(bytes: Uint8Array, locator: SourceLocator, replacement: Uint8Array): WriteResult
+
+export declare function pptxReplaceParagraphText(bytes: Uint8Array, locator: SourceLocator, text: string): WriteResult
+
+export declare function pptxReplaceText(bytes: Uint8Array, locator: SourceLocator, lines: Array<string>): WriteResult
+
+/** Edit one chart-data cell in an XLSX workbook embedded in a PPTX. */
+export declare function pptxSetEmbeddedChartCell(bytes: Uint8Array, embedded: SourceLocator, sheetName: string, address: string, value: string): WriteResult
+
+export declare function pptxSetFonts(bytes: Uint8Array, locator: SourceLocator, latin?: string | undefined | null, eastAsian?: string | undefined | null): WriteResult
+
+export declare function pptxSetNotes(bytes: Uint8Array, locator: SourceLocator, lines: Array<string>): WriteResult
+
+export declare function pptxSetParagraphLevel(bytes: Uint8Array, locator: SourceLocator, level: number): WriteResult
+
+export declare function pptxSetShapeGeometry(bytes: Uint8Array, locator: SourceLocator, x: number, y: number, width: number, height: number): WriteResult
+
+export declare function pptxSetShapeHidden(bytes: Uint8Array, locator: SourceLocator, hidden: boolean): WriteResult
+
+export declare function pptxSetSlideHidden(bytes: Uint8Array, locator: SourceLocator, hidden: boolean): WriteResult
+
+export declare function pptxSetTextAutofit(bytes: Uint8Array, locator: SourceLocator): WriteResult
+
+export interface PptxSlideChange {
+  kind: string
+  label: string
+  original: string
+  revised: string
+}
+
+export interface PptxSlideDiff {
+  slideNumber: number
+  status: string
+  changes: Array<PptxSlideChange>
+  original?: PptxSlideSnapshot
+  revised?: PptxSlideSnapshot
+}
+
+export interface PptxSlideProductionMetrics {
+  slideNumber: number
+  locator: SourceLocator
+  hidden: boolean
+  wordCount: number
+  notesWordCount: number
+  textBoxCount: number
+  tableCount: number
+  chartCount: number
+  imageCount: number
+  hyperlinkCount: number
+  videoCount: number
+  audioCount: number
+  mediaCount: number
+  transitionCount: number
+  animationsPresent: boolean
+  smallFontRunCount: number
+  dense: boolean
+}
+
+export interface PptxSlideSnapshot {
+  slideNumber: number
+  locator: SourceLocator
+  text: string
+  notes: string
+  shapeCount: number
+  textBoxCount: number
+  tableCount: number
+  chartCount: number
+  imageCount: number
+  hyperlinkCount: number
+  videoCount: number
+  audioCount: number
+  mediaCount: number
+  textBlocks: Array<string>
+  hyperlinkTargets: Array<string>
+  imageFingerprints: Array<string>
+  chartFingerprints: Array<string>
+  tableFingerprints: Array<string>
+}
+
+export declare function pptxStripRevisionTracking(bytes: Uint8Array): WriteResult
+
+export interface PptxTransform {
+  x: number
+  y: number
+  cx: number
+  cy: number
+}
+
+export interface PreservationEntry {
+  part: string
+  byteIdentical: boolean
+  reason: string
+}
+
+export interface ProjectionOrigin {
+  /** direct, synthetic, or composite. */
+  kind: string
+  source?: SourceLocator
+  sources?: Array<SourceLocator>
+  syntheticKind?: string
+}
+
+export interface SourceLocator {
+  /**
+   * Versioned, complete mutation address. Consumers must store and return
+   * this value rather than rebuilding it from the display fields below.
+   */
+  opaque: string
+  format: string
+  part: string
+  kind: string
+  nativeId?: string
+  nativeName?: string
+  path: Array<number>
+}
+
+export interface SourceLoss {
+  owner?: SourceLocator
+  kind: string
+  feature: string
+}
+
+/**
+ * Stable, versioned evidence object. Fields which do not apply to `kind` are
+ * absent. This deliberately mirrors the Rust evidence model without exposing
+ * Rust's Debug format as an API.
+ */
+export interface SourceMetadata {
+  schemaVersion: number
+  kind: string
+  nativeNodes?: Array<NativeXmlNode>
+  relationshipId?: string
+  mediaPart?: string
+  embedded?: boolean
+  format?: string
+  capabilities?: Array<string>
+  order?: number
+  name?: string
+  visibility?: string
+  address?: string
+  rawValue?: string
+  displayedValue?: string
+  valueType?: string
+  formula?: string
+  cachedValue?: string
+  styleIndex?: number
+  style?: SpreadsheetCellStyle
+  row?: number
+  height?: number
+  hidden?: boolean
+  outlineLevel?: number
+  min?: number
+  max?: number
+  width?: number
+  localSheetId?: number
+  displayName?: string
+  reference?: string
+  subject?: string
+  relationshipType?: string
+  shapeKind?: string
+  transform?: PptxTransform
+  slideTransform?: PptxTransform
+  fillNodes?: Array<NativeXmlNode>
+  presetGeometry?: string
+  paragraphStyle?: string
+  listLevel?: number
+  placeholderType?: string
+  placeholderIndex?: string
+}
+
+export interface SourceNode {
+  locator: SourceLocator
+  text?: string
+  metadata?: SourceMetadata
+}
+
+export interface SpreadsheetCellStyle {
+  numberFormat: string
+  fontName: string
+  fontSize?: number
+  bold: boolean
+  italic: boolean
+  fill: string
+  border: string
+  horizontalAlignment: string
+  verticalAlignment: string
+  wrapText: boolean
+  locked?: boolean
+  hidden?: boolean
 }
 
 /** Fully resolved character style. */
@@ -262,6 +666,14 @@ export declare const enum TableKind {
   layout = 'layout'
 }
 
+export interface TextProjection {
+  paragraph: SourceLocator
+  role: string
+  start: number
+  end: number
+  origin: ProjectionOrigin
+}
+
 /**
  * Parse an in-memory document into the document model, which also carries
  * the embedded assets. Without a format, it is detected from the content.
@@ -272,6 +684,9 @@ export declare const enum TableKind {
  * Rejects with an `Error` carrying a `ConvertErrorCode` on `code`.
  */
 export declare function toDocument(bytes: Uint8Array, format?: Format | undefined | null): Promise<Document>
+
+/** Parse normalized content with its durable native locators and loss ledger. */
+export declare function toDocumentWithSource(bytes: Uint8Array, format?: Format | undefined | null): DocumentWithSource
 
 /**
  * Convert a document file to Markdown. The format is detected from the file
@@ -291,3 +706,109 @@ export declare function toMarkdown(path: string): Promise<string>
  * Rejects with an `Error` carrying a `ConvertErrorCode` on `code`.
  */
 export declare function toMarkdownBytes(bytes: Uint8Array, format?: Format | undefined | null): Promise<string>
+
+export interface WriteResult {
+  bytes: Uint8Array
+  preservation: Array<PreservationEntry>
+}
+
+export declare function xlsxAddSheet(bytes: Uint8Array, workbook: SourceLocator, name: string): WriteResult
+
+export declare function xlsxBuild(spec: XlsxBuildWorkbook): Uint8Array
+
+export interface XlsxBuildCell {
+  text?: string
+  number?: number
+  boolean?: boolean
+  formula?: string
+  styleIndex?: number
+}
+
+export interface XlsxBuildRow {
+  cells: Array<XlsxBuildCell>
+}
+
+export interface XlsxBuildSheet {
+  name: string
+  rows: Array<XlsxBuildRow>
+  columnWidths?: Array<number>
+  rowHeights?: Array<number>
+  autoFilter?: string
+  visibility?: string
+  protected?: boolean
+  frozenRows?: number
+}
+
+export interface XlsxBuildStyle {
+  bold?: boolean
+  fontColor?: string
+  fillColor?: string
+  wrapText?: boolean
+  horizontalAlignment?: string
+  verticalAlignment?: string
+  numberFormat?: string
+}
+
+export interface XlsxBuildWorkbook {
+  sheets: Array<XlsxBuildSheet>
+  styles?: Array<XlsxBuildStyle>
+}
+
+export declare function xlsxClear(bytes: Uint8Array, locator: SourceLocator): WriteResult
+
+export declare function xlsxComparePackages(source: Uint8Array, output: Uint8Array, mutableParts: Array<string>): XlsxPackageComparison
+
+export declare function xlsxEnsureTableRows(bytes: Uint8Array, sheet: SourceLocator, table: SourceLocator, templateRow: number, rowCount: number): WriteResult
+
+export interface XlsxImagePlacement {
+  rowIndex: number
+  columnIndex: number
+  bytes: Uint8Array
+  extension: string
+}
+
+export declare function xlsxNoop(bytes: Uint8Array): WriteResult
+
+export interface XlsxPackageComparison {
+  passed: boolean
+  comparedPartCount: number
+  mismatchedParts: Array<string>
+  missingParts: Array<string>
+  extraParts: Array<string>
+}
+
+export declare function xlsxPackageEvidence(bytes: Uint8Array): XlsxPackageEvidence
+
+export interface XlsxPackageEvidence {
+  parts: Array<string>
+  drawings: Array<string>
+  vmlDrawings: Array<string>
+  controlProperties: Array<string>
+}
+
+export declare function xlsxRenameSheet(bytes: Uint8Array, sheet: SourceLocator, newName: string): WriteResult
+
+export declare function xlsxResizeTable(bytes: Uint8Array, table: SourceLocator, reference: string): WriteResult
+
+export interface XlsxRichTextRun {
+  text: string
+  fontColor?: string
+}
+
+export declare function xlsxSetBoolean(bytes: Uint8Array, locator: SourceLocator, value: boolean): WriteResult
+
+export declare function xlsxSetColumnWidth(bytes: Uint8Array, sheet: SourceLocator, column: number, width: number): WriteResult
+
+export declare function xlsxSetFormula(bytes: Uint8Array, locator: SourceLocator, formula: string): WriteResult
+
+export declare function xlsxSetNumber(bytes: Uint8Array, locator: SourceLocator, value: number): WriteResult
+
+export declare function xlsxSetRichText(bytes: Uint8Array, locator: SourceLocator, runs: Array<XlsxRichTextRun>): WriteResult
+
+export declare function xlsxSetSheetImages(bytes: Uint8Array, sheet: SourceLocator, placements: Array<XlsxImagePlacement>): WriteResult
+
+export declare function xlsxSetString(bytes: Uint8Array, locator: SourceLocator, value: string): WriteResult
+
+export declare function xlsxSetStringAt(bytes: Uint8Array, sheet: SourceLocator, address: string, value: string): WriteResult
+
+export declare function xlsxStyleCellAt(bytes: Uint8Array, sheet: SourceLocator, address: string, fillColor: string | undefined | null, wrapText: boolean): WriteResult

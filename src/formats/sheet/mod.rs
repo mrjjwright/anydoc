@@ -1,10 +1,17 @@
-//! Excel spreadsheets (xlsx, xlsm, xlsb, xls) via calamine.
+//! Excel and OpenDocument spreadsheets via calamine.
 
 use crate::error::ConvertError;
-use crate::model::{Block, Cell, Document, GridBuilder, Inline, TableKind};
+use crate::model::{
+    Block, Cell, Document, DocumentWithSource, GridBuilder, Inline, SourceLocator, SourceMap,
+    SourceMetadata, SourceNode, SourceNodeKind, SpreadsheetCellSource, SpreadsheetCellStyle,
+    SpreadsheetColumnSource, SpreadsheetRowSource, SpreadsheetSheetVisibility,
+    SpreadsheetValueType, TableKind,
+};
+use crate::package::Package;
+use crate::package::relationships::{read_rels, rels_part_for};
 use crate::shared::header::resolve_header_rows;
 use crate::shared::text::clean_text;
-use calamine::{Data, Dimensions, Reader, Sheets, open_workbook_auto_from_rs};
+use calamine::{Data, Dimensions, Reader, SheetVisible, Sheets, open_workbook_auto_from_rs};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
@@ -21,16 +28,105 @@ fn contained<T>(op: &str, f: impl FnOnce() -> T) -> Result<T, ConvertError> {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
-    let mut workbook =
+    Ok(parse_with_source(bytes)?.document)
+}
+
+/// Parse a workbook and retain workbook, sheet and cell source evidence.
+pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertError> {
+    parse_with_source_kind(bytes, false)
+}
+
+/// Parse an ODS workbook when the caller has already identified its format.
+pub fn parse_ods_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertError> {
+    parse_with_source_kind(bytes, true)
+}
+
+fn parse_with_source_kind(
+    bytes: &[u8],
+    force_ods: bool,
+) -> Result<DocumentWithSource, ConvertError> {
+    let mut workbook = if force_ods {
+        contained("ODS workbook open", || calamine::Ods::new(Cursor::new(bytes)))?
+            .map(Sheets::Ods)
+            .map_err(|error| ConvertError::malformed(format!("unreadable ODS workbook: {error}")))?
+    } else {
         contained("workbook open", || open_workbook_auto_from_rs(Cursor::new(bytes)))?
-            .map_err(map_open_error)?;
+            .map_err(map_open_error)?
+    };
+    let source_format = match &workbook {
+        Sheets::Xlsx(_) => "xlsx",
+        Sheets::Xls(_) => "xls",
+        Sheets::Xlsb(_) => "xlsb",
+        Sheets::Ods(_) => "ods",
+    };
     let sheet_names = contained("sheet listing", || workbook.sheet_names().to_owned())?;
+    let sheet_metadata = workbook.sheets_metadata().to_vec();
+    let xlsx_parts =
+        if source_format == "xlsx" { xlsx_sheet_parts(bytes)? } else { HashMap::new() };
+    let xlsx_cells = if source_format == "xlsx" {
+        xlsx_cell_evidence(bytes, xlsx_parts.values())?
+    } else {
+        HashMap::new()
+    };
+    let xlsx_styles = if source_format == "xlsx" { xlsx_styles(bytes)? } else { Vec::new() };
     let multi_sheet = sheet_names.len() > 1;
     let merged = merged_regions(&mut workbook, &sheet_names)?;
 
     let mut doc = Document::default();
+    let mut source = SourceMap::default();
+    source.nodes.push(SourceNode {
+        locator: SourceLocator {
+            format: source_format.into(),
+            part: "workbook".into(),
+            kind: SourceNodeKind::Workbook,
+            native_id: None,
+            native_name: None,
+            path: vec![],
+        },
+        text: None,
+        metadata: Some(SourceMetadata::Workbook {
+            format: source_format.into(),
+            capabilities: if source_format == "xlsx" {
+                vec!["cell.setValue".into(), "cell.setFormula".into(), "cell.clear".into()]
+            } else {
+                Vec::new()
+            },
+        }),
+    });
+    if source_format == "xlsx" {
+        append_xlsx_workbook_evidence(bytes, &mut source)?;
+    }
     let mut failed = 0usize;
-    for name in &sheet_names {
+    for (sheet_index, name) in sheet_names.iter().enumerate() {
+        let visibility = sheet_metadata
+            .iter()
+            .find(|sheet| sheet.name == *name)
+            .map(|sheet| spreadsheet_visibility(sheet.visible))
+            .unwrap_or(SpreadsheetSheetVisibility::Unknown);
+        source.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: source_format.into(),
+                part: xlsx_parts.get(name).cloned().unwrap_or_else(|| "workbook".into()),
+                kind: SourceNodeKind::Sheet,
+                native_id: Some(name.clone()),
+                native_name: Some(name.clone()),
+                path: vec![sheet_index as u32],
+            },
+            text: None,
+            metadata: Some(SourceMetadata::Sheet {
+                order: sheet_index as u32,
+                name: name.clone(),
+                visibility,
+            }),
+        });
+        if source_format == "xlsx" {
+            append_xlsx_sheet_evidence(
+                bytes,
+                xlsx_parts.get(name).map(String::as_str).unwrap_or(name),
+                sheet_index as u32,
+                &mut source,
+            )?;
+        }
         let range = match contained("worksheet read", || workbook.worksheet_range(name))? {
             Ok(r) => r,
             Err(e) => {
@@ -39,6 +135,14 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
                 continue;
             }
         };
+        let formulas =
+            match contained("worksheet formula read", || workbook.worksheet_formula(name))? {
+                Ok(range) => Some(range),
+                Err(error) => {
+                    log::warn!("formula evidence unavailable for sheet {name:?}: {error}");
+                    None
+                }
+            };
         if range.is_empty() {
             continue;
         }
@@ -81,6 +185,49 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         for (r, row) in range.rows().enumerate() {
             builder.next_row();
             for (c, data) in row.iter().enumerate() {
+                let absolute_row = start.0 + r as u32;
+                let absolute_column = start.1 + c as u32;
+                let formula = formulas
+                    .as_ref()
+                    .and_then(|formulas| formulas.get_value((absolute_row, absolute_column)))
+                    .filter(|formula| !formula.is_empty())
+                    .cloned();
+                let address = a1_address(absolute_row, absolute_column);
+                let sheet_part = xlsx_parts.get(name).cloned().unwrap_or_else(|| name.clone());
+                let native_cell_exists =
+                    xlsx_cells.get(&sheet_part).is_some_and(|cells| cells.contains_key(&address));
+                if !matches!(data, Data::Empty) || formula.is_some() || native_cell_exists {
+                    let raw_value = raw_data(data);
+                    let displayed_value = format_data(data);
+                    let style_index = xlsx_cells
+                        .get(&sheet_part)
+                        .and_then(|cells| cells.get(&address))
+                        .copied()
+                        .flatten();
+                    source.nodes.push(SourceNode {
+                        locator: SourceLocator {
+                            format: source_format.into(),
+                            part: sheet_part.clone(),
+                            kind: SourceNodeKind::Cell,
+                            native_id: Some(address.clone()),
+                            native_name: None,
+                            path: vec![sheet_index as u32, absolute_row, absolute_column],
+                        },
+                        text: Some(raw_value.clone()),
+                        metadata: Some(SourceMetadata::Cell(Box::new(SpreadsheetCellSource {
+                            address: address.clone(),
+                            raw_value: raw_value.clone(),
+                            displayed_value,
+                            value_type: spreadsheet_value_type(data),
+                            formula: formula.clone(),
+                            cached_value: formula
+                                .and_then(|_| (!matches!(data, Data::Empty)).then_some(raw_value)),
+                            style_index,
+                            style: style_index
+                                .and_then(|index| xlsx_styles.get(index as usize).cloned()),
+                        }))),
+                    });
+                }
                 if covered.contains(&(r, c)) {
                     builder.covered();
                     continue;
@@ -99,6 +246,44 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
                 }
             }
         }
+        if let Some(addresses) =
+            xlsx_cells.get(xlsx_parts.get(name).map(String::as_str).unwrap_or(name.as_str()))
+        {
+            for (address, style_index) in addresses {
+                let already_recorded = source.nodes.iter().any(|node| {
+                    node.locator.kind == SourceNodeKind::Cell
+                        && node.locator.part
+                            == xlsx_parts.get(name).map(String::as_str).unwrap_or(name.as_str())
+                        && node.locator.native_id.as_deref() == Some(address)
+                });
+                if already_recorded {
+                    continue;
+                }
+                let (row, column) = parse_a1_address(address)?;
+                source.nodes.push(SourceNode {
+                    locator: SourceLocator {
+                        format: source_format.into(),
+                        part: xlsx_parts.get(name).cloned().unwrap_or_else(|| name.clone()),
+                        kind: SourceNodeKind::Cell,
+                        native_id: Some(address.clone()),
+                        native_name: None,
+                        path: vec![sheet_index as u32, row, column],
+                    },
+                    text: Some(String::new()),
+                    metadata: Some(SourceMetadata::Cell(Box::new(SpreadsheetCellSource {
+                        address: address.clone(),
+                        raw_value: String::new(),
+                        displayed_value: String::new(),
+                        value_type: SpreadsheetValueType::Empty,
+                        formula: None,
+                        cached_value: None,
+                        style_index: *style_index,
+                        style: style_index
+                            .and_then(|index| xlsx_styles.get(index as usize).cloned()),
+                    }))),
+                });
+            }
+        }
         // A spreadsheet marks no header row, so the shape of the data decides.
         let mut table = builder.finish(TableKind::Data);
         if table.grid.is_empty() {
@@ -113,7 +298,368 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     if !sheet_names.is_empty() && failed == sheet_names.len() {
         return Err(ConvertError::malformed("no sheet in the workbook could be read"));
     }
-    Ok(doc)
+    Ok(DocumentWithSource { document: doc, source })
+}
+
+fn xlsx_sheet_parts(bytes: &[u8]) -> Result<HashMap<String, String>, ConvertError> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut package = Package::open(bytes)?;
+    let workbook_part = "xl/workbook.xml";
+    let workbook = package.required_xml_part(workbook_part)?;
+    let rels = read_rels(&mut package, &rels_part_for(workbook_part))?;
+    let mut parts = HashMap::new();
+    if let Some(sheets) = workbook.first_descendant(MAIN, "sheets") {
+        for sheet in sheets.find_all(MAIN, "sheet") {
+            let Some(name) = sheet.attr(MAIN, "name") else { continue };
+            let Some(rel_id) = sheet.attr_qualified(crate::package::xml::ns::R, "id") else {
+                continue;
+            };
+            let Some(target) = rels.internal_target(rel_id) else { continue };
+            if let Ok(resolved) = crate::package::path::resolve(workbook_part, target) {
+                parts.insert(name.to_string(), resolved.path);
+            }
+        }
+    }
+    Ok(parts)
+}
+
+fn xlsx_cell_evidence<'a>(
+    bytes: &[u8],
+    parts: impl Iterator<Item = &'a String>,
+) -> Result<HashMap<String, HashMap<String, Option<u32>>>, ConvertError> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut package = Package::open(bytes)?;
+    let mut out = HashMap::new();
+    for part in parts {
+        let tree = package.required_xml_part(part)?;
+        let cells = tree
+            .descendants(MAIN, "c")
+            .filter_map(|cell| {
+                let address = cell.attr(MAIN, "r")?.to_string();
+                let style = cell.attr(MAIN, "s").and_then(|value| value.parse().ok());
+                Some((address, style))
+            })
+            .collect();
+        out.insert(part.clone(), cells);
+    }
+    Ok(out)
+}
+
+fn xlsx_styles(bytes: &[u8]) -> Result<Vec<SpreadsheetCellStyle>, ConvertError> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut package = Package::open(bytes)?;
+    let Some(tree) = package.optional_xml_part("xl/styles.xml")? else { return Ok(Vec::new()) };
+    let custom_formats: HashMap<u32, String> = tree
+        .descendants(MAIN, "numFmt")
+        .filter_map(|node| {
+            Some((
+                node.attr(MAIN, "numFmtId")?.parse().ok()?,
+                node.attr(MAIN, "formatCode")?.into(),
+            ))
+        })
+        .collect();
+    let fonts: Vec<&crate::package::xml::Element> = tree
+        .first_descendant(MAIN, "fonts")
+        .map(|node| node.find_all(MAIN, "font").collect())
+        .unwrap_or_default();
+    let fills: Vec<&crate::package::xml::Element> = tree
+        .first_descendant(MAIN, "fills")
+        .map(|node| node.find_all(MAIN, "fill").collect())
+        .unwrap_or_default();
+    let borders: Vec<&crate::package::xml::Element> = tree
+        .first_descendant(MAIN, "borders")
+        .map(|node| node.find_all(MAIN, "border").collect())
+        .unwrap_or_default();
+    let Some(cell_xfs) = tree.first_descendant(MAIN, "cellXfs") else { return Ok(Vec::new()) };
+    Ok(cell_xfs
+        .find_all(MAIN, "xf")
+        .map(|xf| {
+            let id = |name: &str| xf.attr(MAIN, name).and_then(|value| value.parse::<usize>().ok());
+            let font = id("fontId").and_then(|index| fonts.get(index).copied());
+            let fill = id("fillId").and_then(|index| fills.get(index).copied());
+            let border = id("borderId").and_then(|index| borders.get(index).copied());
+            let alignment = xf.find(MAIN, "alignment");
+            let protection = xf.find(MAIN, "protection");
+            let num_fmt_id = id("numFmtId").unwrap_or(0) as u32;
+            SpreadsheetCellStyle {
+                number_format: custom_formats
+                    .get(&num_fmt_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("builtin:{num_fmt_id}")),
+                font_name: font
+                    .and_then(|node| node.find(MAIN, "name"))
+                    .and_then(|node| node.attr(MAIN, "val"))
+                    .unwrap_or("")
+                    .into(),
+                font_size: font
+                    .and_then(|node| node.find(MAIN, "sz"))
+                    .and_then(|node| node.attr(MAIN, "val"))
+                    .and_then(|value| value.parse().ok()),
+                bold: font.is_some_and(|node| node.find(MAIN, "b").is_some()),
+                italic: font.is_some_and(|node| node.find(MAIN, "i").is_some()),
+                fill: fill.map(xlsx_element_summary).unwrap_or_default(),
+                border: border.map(xlsx_element_summary).unwrap_or_default(),
+                horizontal_alignment: alignment
+                    .and_then(|node| node.attr(MAIN, "horizontal"))
+                    .unwrap_or("")
+                    .into(),
+                vertical_alignment: alignment
+                    .and_then(|node| node.attr(MAIN, "vertical"))
+                    .unwrap_or("")
+                    .into(),
+                wrap_text: alignment
+                    .and_then(|node| node.attr(MAIN, "wrapText"))
+                    .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+                locked: protection.and_then(|node| xlsx_bool_attr(node, MAIN, "locked")),
+                hidden: protection.and_then(|node| xlsx_bool_attr(node, MAIN, "hidden")),
+            }
+        })
+        .collect())
+}
+
+fn xlsx_bool_attr(node: &crate::package::xml::Element, ns: &str, name: &str) -> Option<bool> {
+    node.attr(ns, name).map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+fn xlsx_element_summary(node: &crate::package::xml::Element) -> String {
+    node.descendant_elems()
+        .filter_map(|child| {
+            let attrs = child
+                .attrs
+                .iter()
+                .map(|attr| format!("{}={}", attr.local, attr.value))
+                .collect::<Vec<_>>()
+                .join(",");
+            (!attrs.is_empty()).then(|| format!("{}({attrs})", child.local))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn append_xlsx_workbook_evidence(bytes: &[u8], source: &mut SourceMap) -> Result<(), ConvertError> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut package = Package::open(bytes)?;
+    let workbook = package.required_xml_part("xl/workbook.xml")?;
+    for (index, name) in workbook.descendants(MAIN, "definedName").enumerate() {
+        let native_name = name.attr(MAIN, "name").unwrap_or("").to_string();
+        source.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "xlsx".into(),
+                part: "xl/workbook.xml".into(),
+                kind: SourceNodeKind::DefinedName,
+                native_id: Some(native_name.clone()),
+                native_name: Some(native_name.clone()),
+                path: vec![index as u32],
+            },
+            text: Some(name.text()),
+            metadata: Some(SourceMetadata::SpreadsheetDefinedName {
+                name: native_name,
+                formula: name.text(),
+                local_sheet_id: name
+                    .attr(MAIN, "localSheetId")
+                    .and_then(|value| value.parse().ok()),
+            }),
+        });
+    }
+    let categories = [
+        ("xl/charts/", "chart"),
+        ("xl/drawings/", "drawing"),
+        ("xl/comments", "comment"),
+        ("xl/pivot", "pivot"),
+        ("xl/externalLinks/", "externalLink"),
+        ("xl/vbaProject.bin", "macro"),
+    ];
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| {
+        ConvertError::malformed(format!("not a readable XLSX archive: {error}"))
+    })?;
+    for index in 0..archive.len() {
+        let file =
+            archive.by_index(index).map_err(|error| ConvertError::malformed(error.to_string()))?;
+        let part = file.name().to_string();
+        let Some((_, subject)) = categories.iter().find(|(prefix, _)| part.starts_with(prefix))
+        else {
+            continue;
+        };
+        source.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "xlsx".into(),
+                part: part.clone(),
+                kind: SourceNodeKind::PackagePart,
+                native_id: Some(part.clone()),
+                native_name: None,
+                path: vec![index as u32],
+            },
+            text: None,
+            metadata: Some(SourceMetadata::SpreadsheetUnsupported {
+                subject: (*subject).into(),
+                relationship_type: part,
+            }),
+        });
+    }
+    Ok(())
+}
+
+fn append_xlsx_sheet_evidence(
+    bytes: &[u8],
+    part: &str,
+    sheet_index: u32,
+    source: &mut SourceMap,
+) -> Result<(), ConvertError> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut package = Package::open(bytes)?;
+    let sheet = package.required_xml_part(part)?;
+    for row in sheet.descendants(MAIN, "row") {
+        let number: u32 = row.attr(MAIN, "r").and_then(|value| value.parse().ok()).unwrap_or(0);
+        source.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "xlsx".into(),
+                part: part.into(),
+                kind: SourceNodeKind::Row,
+                native_id: Some(number.to_string()),
+                native_name: None,
+                path: vec![sheet_index, number.saturating_sub(1)],
+            },
+            text: None,
+            metadata: Some(SourceMetadata::SpreadsheetRow(SpreadsheetRowSource {
+                row: number,
+                height: row.attr(MAIN, "ht").and_then(|value| value.parse().ok()),
+                hidden: xlsx_bool_attr(row, MAIN, "hidden").unwrap_or(false),
+                outline_level: row
+                    .attr(MAIN, "outlineLevel")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+            })),
+        });
+    }
+    for (index, column) in sheet.descendants(MAIN, "col").enumerate() {
+        let min = column.attr(MAIN, "min").and_then(|value| value.parse().ok()).unwrap_or(0);
+        let max = column.attr(MAIN, "max").and_then(|value| value.parse().ok()).unwrap_or(min);
+        source.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "xlsx".into(),
+                part: part.into(),
+                kind: SourceNodeKind::Column,
+                native_id: Some(format!("{min}:{max}")),
+                native_name: None,
+                path: vec![sheet_index, index as u32],
+            },
+            text: None,
+            metadata: Some(SourceMetadata::SpreadsheetColumn(SpreadsheetColumnSource {
+                min,
+                max,
+                width: column.attr(MAIN, "width").and_then(|value| value.parse().ok()),
+                hidden: xlsx_bool_attr(column, MAIN, "hidden").unwrap_or(false),
+                outline_level: column
+                    .attr(MAIN, "outlineLevel")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+            })),
+        });
+    }
+    let rels = read_rels(&mut package, &rels_part_for(part))?;
+    for (_, rel) in rels.iter() {
+        if !rel.rel_type.ends_with("/table") {
+            continue;
+        }
+        if rel.mode != crate::package::relationships::TargetMode::Internal {
+            continue;
+        }
+        let resolved = crate::package::path::resolve(part, &rel.target)?;
+        let table = package.required_xml_part(&resolved.path)?;
+        let table_node = if table.is(MAIN, "table") {
+            &table
+        } else {
+            table.first_descendant(MAIN, "table").unwrap_or(&table)
+        };
+        let name = table_node.attr_any("name").unwrap_or("").to_string();
+        source.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "xlsx".into(),
+                part: resolved.path.clone(),
+                kind: SourceNodeKind::Table,
+                native_id: table_node.attr_any("id").map(str::to_string),
+                native_name: Some(name.clone()),
+                path: vec![sheet_index],
+            },
+            text: None,
+            metadata: Some(SourceMetadata::SpreadsheetTable {
+                name,
+                display_name: table_node.attr_any("displayName").unwrap_or("").into(),
+                reference: table_node.attr_any("ref").unwrap_or("").into(),
+            }),
+        });
+    }
+    Ok(())
+}
+
+fn spreadsheet_visibility(visibility: SheetVisible) -> SpreadsheetSheetVisibility {
+    match visibility {
+        SheetVisible::Visible => SpreadsheetSheetVisibility::Visible,
+        SheetVisible::Hidden => SpreadsheetSheetVisibility::Hidden,
+        SheetVisible::VeryHidden => SpreadsheetSheetVisibility::VeryHidden,
+    }
+}
+
+fn spreadsheet_value_type(data: &Data) -> SpreadsheetValueType {
+    match data {
+        Data::Empty => SpreadsheetValueType::Empty,
+        Data::String(_) => SpreadsheetValueType::String,
+        Data::Float(_) => SpreadsheetValueType::Float,
+        Data::Int(_) => SpreadsheetValueType::Integer,
+        Data::Bool(_) => SpreadsheetValueType::Boolean,
+        Data::Error(_) => SpreadsheetValueType::Error,
+        Data::DateTime(_) => SpreadsheetValueType::DateTime,
+        Data::DateTimeIso(_) => SpreadsheetValueType::DateTimeIso,
+        Data::DurationIso(_) => SpreadsheetValueType::DurationIso,
+    }
+}
+
+fn raw_data(data: &Data) -> String {
+    match data {
+        Data::Empty => String::new(),
+        Data::String(value) => value.clone(),
+        Data::Float(value) => value.to_string(),
+        Data::Int(value) => value.to_string(),
+        Data::Bool(value) => value.to_string(),
+        Data::Error(value) => format!("{value:?}"),
+        Data::DateTime(value) => value.as_f64().to_string(),
+        Data::DateTimeIso(value) | Data::DurationIso(value) => value.clone(),
+    }
+}
+
+fn a1_address(row: u32, column: u32) -> String {
+    let mut number = column as u64 + 1;
+    let mut letters = String::new();
+    while number > 0 {
+        let remainder = ((number - 1) % 26) as u8;
+        letters.insert(0, char::from(b'A' + remainder));
+        number = (number - 1) / 26;
+    }
+    format!("{letters}{}", row as u64 + 1)
+}
+
+fn parse_a1_address(address: &str) -> Result<(u32, u32), ConvertError> {
+    let split = address
+        .find(|character: char| character.is_ascii_digit())
+        .ok_or_else(|| ConvertError::malformed(format!("invalid XLSX cell address {address}")))?;
+    let (letters, digits) = address.split_at(split);
+    let mut column = 0u32;
+    for byte in letters.bytes() {
+        if !byte.is_ascii_alphabetic() {
+            return Err(ConvertError::malformed(format!("invalid XLSX cell address {address}")));
+        }
+        column = column
+            .checked_mul(26)
+            .and_then(|value| value.checked_add(u32::from(byte.to_ascii_uppercase() - b'A' + 1)))
+            .ok_or_else(|| ConvertError::malformed("XLSX column address overflow"))?;
+    }
+    let row: u32 = digits
+        .parse()
+        .map_err(|_| ConvertError::malformed(format!("invalid XLSX cell address {address}")))?;
+    if row == 0 || column == 0 {
+        return Err(ConvertError::malformed(format!("invalid XLSX cell address {address}")));
+    }
+    Ok((row - 1, column - 1))
 }
 
 /// Merged regions per sheet, where the container format exposes them (xlsx
@@ -244,6 +790,45 @@ mod tests {
         w.finish().unwrap().into_inner()
     }
 
+    fn provenance_xlsx() -> Vec<u8> {
+        let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="2" width="22.5" hidden="1" outlineLevel="2"/></cols><sheetData><row r="1" ht="18.5" hidden="1" outlineLevel="3"><c r="A1"><f>SUM(1,2)</f><v>3</v></c></row><row r="3"><c r="C3" t="inlineStr"><is><t xml:space="preserve"> raw </t></is></c></row></sheetData><tableParts count="1"><tablePart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rIdTable"/></tableParts></worksheet>"#;
+        let workbook = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Hidden facts" sheetId="9" state="veryHidden" r:id="rId1"/></sheets><definedNames><definedName name="Print_Area" localSheetId="0">'Hidden facts'!$A$1:$C$3</definedName></definedNames></workbook>"#;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, body) in [
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            ),
+            ("xl/workbook.xml", workbook),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            ("xl/worksheets/sheet1.xml", sheet),
+            (
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTable" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/tables/table1.xml",
+                r#"<?xml version="1.0"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="FactsTable" displayName="FactsTable" ref="A1:C3"/>"#,
+            ),
+            ("xl/charts/chart1.xml", "chart"),
+            ("xl/comments1.xml", "comments"),
+            ("xl/pivotTables/pivotTable1.xml", "pivot"),
+            ("xl/externalLinks/externalLink1.xml", "external"),
+            ("xl/vbaProject.bin", "macro"),
+        ] {
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(body.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
     fn covered_count(doc: &Document) -> usize {
         let Some(Block::Table(t)) = doc.blocks.first() else {
             panic!("expected a table, got {:?}", doc.blocks.first());
@@ -306,5 +891,110 @@ mod tests {
         let days = (26.0 * 3600.0 + 30.0 * 60.0 + 15.0) / 86_400.0;
         assert_eq!(format_duration_days(days), "26:30:15");
         assert_eq!(format_duration_days(-0.5), "-12:00:00");
+    }
+
+    #[test]
+    fn workbook_sheet_and_cell_provenance_is_native_and_typed() {
+        let parsed = parse_with_source(&provenance_xlsx()).unwrap();
+        let nodes = &parsed.source.nodes;
+        assert!(matches!(
+            nodes[0].metadata,
+            Some(SourceMetadata::Workbook { ref format, .. }) if format == "xlsx"
+        ));
+        let sheet_node =
+            nodes.iter().find(|node| node.locator.kind == SourceNodeKind::Sheet).unwrap();
+        assert_eq!(sheet_node.locator.native_id.as_deref(), Some("Hidden facts"));
+        assert!(matches!(
+            sheet_node.metadata,
+            Some(SourceMetadata::Sheet {
+                order: 0,
+                visibility: SpreadsheetSheetVisibility::VeryHidden,
+                ..
+            })
+        ));
+
+        let formula =
+            nodes.iter().find(|node| node.locator.native_id.as_deref() == Some("A1")).unwrap();
+        assert_eq!(formula.locator.part, "xl/worksheets/sheet1.xml");
+        assert_eq!(formula.locator.path, [0, 0, 0]);
+        let Some(SourceMetadata::Cell(cell)) = &formula.metadata else { panic!() };
+        assert_eq!(cell.raw_value, "3");
+        assert_eq!(cell.value_type, SpreadsheetValueType::Float);
+        assert_eq!(cell.formula.as_deref(), Some("SUM(1,2)"));
+        assert_eq!(cell.displayed_value, "3");
+        assert_eq!(cell.cached_value.as_deref(), Some("3"));
+
+        let raw =
+            nodes.iter().find(|node| node.locator.native_id.as_deref() == Some("C3")).unwrap();
+        let Some(SourceMetadata::Cell(cell)) = &raw.metadata else { panic!() };
+        assert_eq!(cell.raw_value, " raw ");
+        assert_eq!(cell.value_type, SpreadsheetValueType::String);
+        assert_eq!(cell.formula, None);
+        assert_eq!(cell.cached_value, None);
+
+        assert!(nodes.iter().any(|node| matches!(
+            node.metadata,
+            Some(SourceMetadata::SpreadsheetDefinedName { ref name, ref formula, local_sheet_id: Some(0) })
+                if name == "Print_Area" && formula.contains("$A$1:$C$3")
+        )));
+        assert!(nodes.iter().any(|node| matches!(
+            node.metadata,
+            Some(SourceMetadata::SpreadsheetRow(SpreadsheetRowSource {
+                row: 1,
+                height: Some(18.5),
+                hidden: true,
+                outline_level: 3
+            }))
+        )));
+        assert!(nodes.iter().any(|node| matches!(
+            node.metadata,
+            Some(SourceMetadata::SpreadsheetColumn(SpreadsheetColumnSource {
+                min: 1,
+                max: 2,
+                width: Some(22.5),
+                hidden: true,
+                outline_level: 2
+            }))
+        )));
+        assert!(nodes.iter().any(|node| matches!(
+            node.metadata,
+            Some(SourceMetadata::SpreadsheetTable { ref name, ref reference, .. })
+                if name == "FactsTable" && reference == "A1:C3"
+        )));
+        let unsupported: HashSet<_> = nodes
+            .iter()
+            .filter_map(|node| match &node.metadata {
+                Some(SourceMetadata::SpreadsheetUnsupported { subject, .. }) => {
+                    Some(subject.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        for subject in ["chart", "comment", "pivot", "externalLink", "macro"] {
+            assert!(unsupported.contains(subject), "missing {subject}: {unsupported:?}");
+        }
+    }
+
+    #[test]
+    fn ods_reports_ods_capability_without_excel_claims() {
+        let bytes = include_bytes!("../../../tests/fixtures/ods/sheet.ods");
+        let parsed = parse_ods_with_source(bytes).unwrap();
+        assert!(matches!(
+            parsed.source.nodes[0].metadata,
+            Some(SourceMetadata::Workbook { ref format, .. }) if format == "ods"
+        ));
+        assert!(parsed.source.nodes.iter().any(|node| node.locator.kind == SourceNodeKind::Sheet));
+        assert!(parsed.source.nodes.iter().all(|node| node.locator.format == "ods"));
+    }
+
+    #[test]
+    fn binary_xls_reports_only_its_own_parser_family() {
+        let bytes = include_bytes!("../../../tests/fixtures/xls/sheet.xls");
+        let parsed = parse_with_source(bytes).unwrap();
+        assert!(matches!(
+            parsed.source.nodes[0].metadata,
+            Some(SourceMetadata::Workbook { ref format, .. }) if format == "xls"
+        ));
+        assert!(parsed.source.nodes.iter().all(|node| node.locator.format == "xls"));
     }
 }

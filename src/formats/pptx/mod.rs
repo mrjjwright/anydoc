@@ -7,7 +7,10 @@ mod cascade;
 
 use crate::error::ConvertError;
 use crate::model::{
-    Block, Cell, Document, GridBuilder, ImageSource, Inline, LinkTarget, Style, TableKind,
+    Block, Cell, Document, DocumentWithSource, GridBuilder, ImageSource, Inline, LinkTarget,
+    NativeAttribute, NativeElement, NativeNode, NormalizedTextRange, NormalizedTextRole,
+    PptxShapeSource, PptxTransform, ProjectionOrigin, SourceLocator, SourceLoss, SourceLossKind,
+    SourceMap, SourceMetadata, SourceNode, SourceNodeKind, Style, TableKind, TextProjection,
     inlines_are_empty,
 };
 use crate::package::relationships::{
@@ -50,6 +53,47 @@ struct MasterInfo {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
+    Ok(parse_with_source(bytes)?.document)
+}
+
+#[derive(Default)]
+struct PptxSource {
+    map: SourceMap,
+}
+
+impl PptxSource {
+    fn push(
+        &mut self,
+        part: &str,
+        kind: SourceNodeKind,
+        native_id: Option<String>,
+        native_name: Option<String>,
+        path: Vec<u32>,
+        text: Option<String>,
+    ) -> SourceLocator {
+        let locator = SourceLocator {
+            format: "pptx".into(),
+            part: part.into(),
+            kind,
+            native_id,
+            native_name,
+            path,
+        };
+        self.map.nodes.push(SourceNode { locator: locator.clone(), text, metadata: None });
+        locator
+    }
+
+    fn loss(&mut self, owner: &SourceLocator, kind: SourceLossKind, feature: &str) {
+        self.map.losses.push(SourceLoss {
+            owner: Some(owner.clone()),
+            kind,
+            feature: feature.into(),
+        });
+    }
+}
+
+/// Parse PPTX content while retaining slide, shape, text-body, paragraph and run provenance.
+pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertError> {
     let pkg = match Package::open(bytes) {
         Ok(p) => p,
         Err(e) => return Err(probe_ole(bytes).unwrap_or(e)),
@@ -70,13 +114,17 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let default_text =
         cascade::parse_level_styles(pres.first_descendant(ns::P, "defaultTextStyle"));
 
-    let slide_paths: Vec<String> = pres
+    let slide_paths: Vec<(String, String)> = pres
         .first_descendant(ns::P, "sldIdLst")
         .map(|list| {
             list.find_all(ns::P, "sldId")
-                .filter_map(|s| s.attr_qualified(ns::R, "id"))
-                .filter_map(|rid| pres_rels.internal_target(rid))
-                .filter_map(|target| path::resolve(&pres_part, target).ok().map(|t| t.path))
+                .filter_map(|s| {
+                    let slide_id = s.attr(ns::P, "id")?.to_string();
+                    let rid = s.attr_qualified(ns::R, "id")?;
+                    let target = pres_rels.internal_target(rid)?;
+                    let part = path::resolve(&pres_part, target).ok()?.path;
+                    Some((slide_id, part))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -88,6 +136,7 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     }
 
     let assets = RefCell::new(AssetSink::new());
+    let source = RefCell::new(PptxSource::default());
     let mut layouts: HashMap<String, LayoutInfo> = HashMap::new();
     let mut masters: HashMap<String, MasterInfo> = HashMap::new();
     let mut blocks: Vec<Block> = Vec::new();
@@ -99,16 +148,16 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let slide_anchors: HashMap<String, String> = slide_paths
         .iter()
         .enumerate()
-        .map(|(i, p)| (p.clone(), format!("slide-{}", i + 1)))
+        .map(|(i, (_, p))| (p.clone(), format!("slide-{}", i + 1)))
         .collect();
     let mut all_rels: Vec<Relationships> = Vec::with_capacity(slide_paths.len());
-    for p in &slide_paths {
+    for (_, p) in &slide_paths {
         all_rels.push(read_rels(&mut pkg.borrow_mut(), &rels_part_for(p))?);
     }
     let targeted: std::collections::HashSet<String> = slide_paths
         .iter()
         .zip(&all_rels)
-        .flat_map(|(p, rels)| {
+        .flat_map(|((_, p), rels)| {
             rels.iter()
                 .filter(|(_, r)| r.rel_type == SLIDE_REL && r.mode == TargetMode::Internal)
                 .filter_map(move |(_, r)| path::resolve(p, &r.target).ok().map(|t| t.path))
@@ -116,7 +165,7 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         .filter(|t| slide_anchors.contains_key(t))
         .collect();
 
-    for (slide_index, slide_path) in slide_paths.iter().enumerate() {
+    for (slide_index, (slide_id, slide_path)) in slide_paths.iter().enumerate() {
         let tree = match pkg.borrow_mut().optional_xml_part(slide_path)? {
             Some(t) => t,
             None => {
@@ -134,6 +183,14 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
             failed += 1;
             continue;
         };
+        source.borrow_mut().push(
+            slide_path,
+            SourceNodeKind::Slide,
+            Some(slide_id.clone()),
+            None,
+            vec![slide_index as u32],
+            None,
+        );
         let slide_rels = &all_rels[slide_index];
 
         let layout_path = rel_target_of_type(slide_rels, slide_path, LAYOUT_REL);
@@ -162,6 +219,9 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
             master,
             instance_counter: &instance_counter,
             slide_anchors: &slide_anchors,
+            source: &source,
+            slide_index: slide_index as u32,
+            shape_counter: StdCell::new(0),
         };
         if targeted.contains(slide_path)
             && let Some(anchor) = slide_anchors.get(slide_path)
@@ -181,6 +241,14 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
             None => None,
         };
         if let Some((notes_path, notes_tree)) = notes {
+            source.borrow_mut().push(
+                &notes_path,
+                SourceNodeKind::Notes,
+                Some(slide_id.clone()),
+                Some("speaker notes".into()),
+                vec![slide_index as u32],
+                None,
+            );
             let notes_rels = read_rels(&mut pkg.borrow_mut(), &rels_part_for(&notes_path))?;
             let notes_ctx = SlideCtx {
                 rels: &notes_rels,
@@ -199,7 +267,9 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
                     continue;
                 }
                 if let Some(tx) = sp.find(ns::P, "txBody") {
-                    parse_text_body(tx, &notes_ctx, None, &mut notes_blocks)?;
+                    let shape = record_shape(sp, &notes_ctx, None);
+                    let text_body = record_text_body(&notes_ctx, &shape, 0);
+                    parse_text_body(tx, &notes_ctx, None, &text_body, &mut notes_blocks)?;
                 }
             }
             if !notes_blocks.is_empty() {
@@ -212,7 +282,29 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     }
 
     let assets = std::mem::take(&mut assets.borrow_mut().assets);
-    Ok(Document { blocks, notes: Vec::new(), assets })
+    {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|error| ConvertError::malformed(error.to_string()))?;
+        let mut source = source.borrow_mut();
+        for index in 0..archive.len() {
+            let file = archive
+                .by_index(index)
+                .map_err(|error| ConvertError::malformed(error.to_string()))?;
+            let part = file.name();
+            if part.starts_with("ppt/embeddings/") {
+                source.push(
+                    part,
+                    SourceNodeKind::PackagePart,
+                    Some(part.into()),
+                    Some("embedded package".into()),
+                    vec![index as u32],
+                    None,
+                );
+            }
+        }
+    }
+    let source = std::mem::take(&mut source.borrow_mut().map);
+    Ok(DocumentWithSource { document: Document { blocks, notes: Vec::new(), assets }, source })
 }
 
 fn rel_target_of_type(rels: &Relationships, base: &str, rel_type: &str) -> Option<String> {
@@ -269,6 +361,9 @@ struct SlideCtx<'a, 'b> {
     /// Slide part path -> the slide's start anchor id, for internal
     /// slide-to-slide links.
     slide_anchors: &'b HashMap<String, String>,
+    source: &'b RefCell<PptxSource>,
+    slide_index: u32,
+    shape_counter: StdCell<u32>,
 }
 
 impl SlideCtx<'_, '_> {
@@ -333,10 +428,25 @@ fn parse_shapes(
     ctx: &SlideCtx,
     blocks: &mut Vec<Block>,
 ) -> Result<(), ConvertError> {
+    parse_shapes_in_group(parent, ctx, blocks, None)
+}
+
+#[derive(Clone, Copy)]
+struct GroupCoordinates {
+    outer: PptxTransform,
+    child: PptxTransform,
+}
+
+fn parse_shapes_in_group(
+    parent: &Element,
+    ctx: &SlideCtx,
+    blocks: &mut Vec<Block>,
+    group: Option<GroupCoordinates>,
+) -> Result<(), ConvertError> {
     for child in parent.child_elems() {
         if child.is(ns::MC, "AlternateContent") {
             if let Some(branch) = crate::shared::mc::alternate_branch(child, SUPPORTED_NS) {
-                parse_shapes(branch, ctx, blocks)?;
+                parse_shapes_in_group(branch, ctx, blocks, group)?;
             }
             continue;
         }
@@ -345,10 +455,28 @@ fn parse_shapes(
         }
         match child.local.as_str() {
             // Connector shapes carry the same `p:txBody` as plain shapes.
-            "sp" | "cxnSp" => parse_shape(child, ctx, blocks)?,
-            "grpSp" => parse_shapes(child, ctx, blocks)?,
-            "graphicFrame" => parse_graphic_frame(child, ctx, blocks)?,
+            "sp" | "cxnSp" => {
+                let shape = record_shape(child, ctx, group);
+                parse_shape(child, ctx, &shape, blocks)?;
+            }
+            "grpSp" => {
+                record_shape(child, ctx, group);
+                let nested = shape_resolved_transform(shape_native_transform(child), group)
+                    .zip(
+                        child
+                            .find(ns::P, "grpSpPr")
+                            .and_then(|v| v.find(ns::A, "xfrm"))
+                            .and_then(group_child_transform),
+                    )
+                    .map(|(outer, child)| GroupCoordinates { outer, child });
+                parse_shapes_in_group(child, ctx, blocks, nested)?;
+            }
+            "graphicFrame" => {
+                let shape = record_shape(child, ctx, group);
+                parse_graphic_frame(child, ctx, &shape, blocks)?;
+            }
             "pic" => {
+                let shape = record_shape(child, ctx, group);
                 let descr = child
                     .first_descendant(ns::P, "cNvPr")
                     .and_then(|p| p.attr(ns::P, "descr"))
@@ -357,6 +485,32 @@ fn parse_shapes(
                 let rid = child.first_descendant(ns::A, "blip").and_then(|b| {
                     b.attr_qualified(ns::R, "embed").or_else(|| b.attr_qualified(ns::R, "link"))
                 });
+                if let Some(rid) = rid {
+                    let mut image_path = shape.path.clone();
+                    image_path.push(0);
+                    let mut source = ctx.source.borrow_mut();
+                    source.push(
+                        ctx.base_part,
+                        SourceNodeKind::Image,
+                        shape.native_id.clone(),
+                        shape.native_name.clone(),
+                        image_path,
+                        None,
+                    );
+                    source.map.nodes.last_mut().unwrap().metadata =
+                        Some(SourceMetadata::PptxImage {
+                            relationship_id: rid.to_string(),
+                            embedded: child
+                                .first_descendant(ns::A, "blip")
+                                .and_then(|b| b.attr_qualified(ns::R, "embed"))
+                                .is_some(),
+                            media_part: ctx
+                                .rels
+                                .internal_target(rid)
+                                .and_then(|target| path::resolve(ctx.base_part, target).ok())
+                                .map(|target| target.path),
+                        });
+                }
                 // External-mode targets (`r:link`) become external image
                 // sources; embedded targets are retained as assets.
                 let source = match rid {
@@ -382,7 +536,115 @@ fn parse_shapes(
     Ok(())
 }
 
-fn parse_shape(sp: &Element, ctx: &SlideCtx, blocks: &mut Vec<Block>) -> Result<(), ConvertError> {
+fn record_shape(shape: &Element, ctx: &SlideCtx, group: Option<GroupCoordinates>) -> SourceLocator {
+    let order = ctx.shape_counter.get();
+    ctx.shape_counter.set(order + 1);
+    let c_nv_pr = shape.first_descendant(ns::P, "cNvPr");
+    let locator = ctx.source.borrow_mut().push(
+        ctx.base_part,
+        SourceNodeKind::Shape,
+        c_nv_pr.and_then(|node| node.attr(ns::P, "id")).map(str::to_string),
+        c_nv_pr.and_then(|node| node.attr(ns::P, "name")).map(str::to_string),
+        vec![ctx.slide_index, order],
+        None,
+    );
+    let sp_pr = shape.find(ns::P, "spPr");
+    let transform = shape_native_transform(shape);
+    let fill = sp_pr
+        .and_then(|v| {
+            v.child_elems().find(|e| {
+                matches!(
+                    e.local.as_str(),
+                    "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill"
+                )
+            })
+        })
+        .map(native_element);
+    let preset_geometry = sp_pr
+        .and_then(|v| v.find(ns::A, "prstGeom"))
+        .and_then(|v| v.attr(ns::A, "prst"))
+        .map(str::to_string);
+    let placeholder = shape.first_descendant(ns::P, "ph");
+    ctx.source.borrow_mut().map.nodes.last_mut().unwrap().metadata =
+        Some(SourceMetadata::PptxShape(PptxShapeSource {
+            kind: shape.local.clone(),
+            transform,
+            slide_transform: shape_resolved_transform(transform, group),
+            fill,
+            preset_geometry,
+            placeholder_type: placeholder.and_then(|v| v.attr(ns::P, "type")).map(str::to_string),
+            placeholder_index: placeholder.and_then(|v| v.attr(ns::P, "idx")).map(str::to_string),
+        }));
+    locator
+}
+
+fn shape_native_transform(shape: &Element) -> Option<PptxTransform> {
+    shape
+        .find(ns::P, "spPr")
+        .and_then(|v| v.find(ns::A, "xfrm"))
+        .or_else(|| shape.find(ns::P, "xfrm"))
+        .or_else(|| shape.find(ns::P, "grpSpPr").and_then(|v| v.find(ns::A, "xfrm")))
+        .and_then(shape_transform)
+}
+
+fn group_child_transform(xfrm: &Element) -> Option<PptxTransform> {
+    let off = xfrm.find(ns::A, "chOff")?;
+    let ext = xfrm.find(ns::A, "chExt")?;
+    Some(PptxTransform {
+        x: off.attr(ns::A, "x")?.parse().ok()?,
+        y: off.attr(ns::A, "y")?.parse().ok()?,
+        cx: ext.attr(ns::A, "cx")?.parse().ok()?,
+        cy: ext.attr(ns::A, "cy")?.parse().ok()?,
+    })
+}
+
+fn shape_resolved_transform(
+    value: Option<PptxTransform>,
+    group: Option<GroupCoordinates>,
+) -> Option<PptxTransform> {
+    let value = value?;
+    let Some(group) = group else { return Some(value) };
+    if group.child.cx == 0 || group.child.cy == 0 {
+        return Some(value);
+    }
+    Some(PptxTransform {
+        x: group.outer.x + (value.x - group.child.x) * group.outer.cx / group.child.cx,
+        y: group.outer.y + (value.y - group.child.y) * group.outer.cy / group.child.cy,
+        cx: value.cx * group.outer.cx / group.child.cx,
+        cy: value.cy * group.outer.cy / group.child.cy,
+    })
+}
+
+fn shape_transform(xfrm: &Element) -> Option<PptxTransform> {
+    let off = xfrm.find(ns::A, "off")?;
+    let ext = xfrm.find(ns::A, "ext")?;
+    Some(PptxTransform {
+        x: off.attr(ns::A, "x")?.parse().ok()?,
+        y: off.attr(ns::A, "y")?.parse().ok()?,
+        cx: ext.attr(ns::A, "cx")?.parse().ok()?,
+        cy: ext.attr(ns::A, "cy")?.parse().ok()?,
+    })
+}
+
+fn record_text_body(ctx: &SlideCtx, shape: &SourceLocator, body_index: u32) -> SourceLocator {
+    let mut path = shape.path.clone();
+    path.push(body_index);
+    ctx.source.borrow_mut().push(
+        ctx.base_part,
+        SourceNodeKind::TextBody,
+        shape.native_id.clone(),
+        shape.native_name.clone(),
+        path,
+        None,
+    )
+}
+
+fn parse_shape(
+    sp: &Element,
+    ctx: &SlideCtx,
+    shape: &SourceLocator,
+    blocks: &mut Vec<Block>,
+) -> Result<(), ConvertError> {
     let ph = sp.first_descendant(ns::P, "ph").map(|p| PhInfo {
         ph_type: p.attr(ns::P, "type").unwrap_or("body").to_string(),
         idx: p.attr(ns::P, "idx").map(str::to_string),
@@ -390,16 +652,18 @@ fn parse_shape(sp: &Element, ctx: &SlideCtx, blocks: &mut Vec<Block>) -> Result<
     if let Some(ph) = &ph
         && matches!(ph.ph_type.as_str(), "sldNum" | "dt" | "ftr")
     {
+        ctx.source.borrow_mut().loss(shape, SourceLossKind::Skipped, &ph.ph_type);
         return Ok(());
     }
     let Some(tx) = sp.find(ns::P, "txBody") else {
         return Ok(());
     };
+    let text_body = record_text_body(ctx, shape, 0);
     // Titles get heading semantics but keep their shape-order position.
     if ph.as_ref().is_some_and(|p| cascade::title_class(&p.ph_type) == TitleClass::Title) {
-        push_title_heading(tx, ctx, ph.as_ref(), blocks)?;
+        push_title_heading(tx, ctx, ph.as_ref(), &text_body, blocks)?;
     } else {
-        parse_text_body(tx, ctx, ph.as_ref(), blocks)?;
+        parse_text_body(tx, ctx, ph.as_ref(), &text_body, blocks)?;
     }
     Ok(())
 }
@@ -410,11 +674,12 @@ fn push_title_heading(
     tx: &Element,
     ctx: &SlideCtx,
     ph: Option<&PhInfo>,
+    text_body: &SourceLocator,
     blocks: &mut Vec<Block>,
 ) -> Result<(), ConvertError> {
     let shape_styles = cascade::parse_level_styles(tx.find(ns::A, "lstStyle"));
     let mut inlines: Vec<Inline> = Vec::new();
-    for p in tx.find_all(ns::A, "p") {
+    for (paragraph_index, p) in tx.find_all(ns::A, "p").enumerate() {
         let ppr = p.find(ns::A, "pPr");
         let lvl: usize =
             ppr.and_then(|pr| pr.attr(ns::A, "lvl")).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -423,7 +688,14 @@ fn push_title_heading(
             props = props.merge(cascade::paragraph_props(ppr));
         }
         let base = props.delta.resolve();
-        let mut para = parse_para_inlines(p, ctx, base);
+        let paragraph = record_paragraph(
+            ctx,
+            text_body,
+            paragraph_index as u32,
+            native_paragraph_text(p),
+            p.find(ns::A, "pPr").map(native_element),
+        );
+        let mut para = parse_para_inlines(p, ctx, base, &paragraph);
         if inlines_are_empty(&para) {
             continue;
         }
@@ -444,6 +716,7 @@ fn parse_text_body(
     tx: &Element,
     ctx: &SlideCtx,
     ph: Option<&PhInfo>,
+    text_body: &SourceLocator,
     blocks: &mut Vec<Block>,
 ) -> Result<(), ConvertError> {
     let shape_styles = cascade::parse_level_styles(tx.find(ns::A, "lstStyle"));
@@ -456,7 +729,7 @@ fn parse_text_body(
     let mut started = [false; cascade::LEVELS];
     let mut list_run: Vec<ListEntry> = Vec::new();
 
-    for p in tx.find_all(ns::A, "p") {
+    for (paragraph_index, p) in tx.find_all(ns::A, "p").enumerate() {
         let ppr = p.find(ns::A, "pPr");
         let lvl: usize =
             ppr.and_then(|pr| pr.attr(ns::A, "lvl")).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -465,7 +738,14 @@ fn parse_text_body(
             props = props.merge(cascade::paragraph_props(ppr));
         }
         let base = props.delta.resolve();
-        let inlines = parse_para_inlines(p, ctx, base);
+        let paragraph = record_paragraph(
+            ctx,
+            text_body,
+            paragraph_index as u32,
+            native_paragraph_text(p),
+            p.find(ns::A, "pPr").map(native_element),
+        );
+        let inlines = parse_para_inlines(p, ctx, base, &paragraph);
         if inlines_are_empty(&inlines) {
             flush_list(blocks, &mut list_run);
             continue;
@@ -508,20 +788,84 @@ fn parse_text_body(
     Ok(())
 }
 
-fn parse_para_inlines(p: &Element, ctx: &SlideCtx, base: Style) -> Vec<Inline> {
+fn record_paragraph(
+    ctx: &SlideCtx,
+    text_body: &SourceLocator,
+    paragraph_index: u32,
+    original_text: String,
+    properties: Option<NativeElement>,
+) -> SourceLocator {
+    let mut path = text_body.path.clone();
+    path.push(paragraph_index);
+    let mut source = ctx.source.borrow_mut();
+    let locator = source.push(
+        ctx.base_part,
+        SourceNodeKind::Paragraph,
+        text_body.native_id.clone(),
+        text_body.native_name.clone(),
+        path,
+        Some(original_text),
+    );
+    source.map.nodes.last_mut().unwrap().metadata =
+        Some(SourceMetadata::PptxParagraph { properties });
+    locator
+}
+
+fn native_paragraph_text(paragraph: &Element) -> String {
+    paragraph
+        .child_elems()
+        .filter(|child| child.is(ns::A, "r"))
+        .filter_map(|child| child.find(ns::A, "t"))
+        .map(Element::text)
+        .collect()
+}
+
+fn parse_para_inlines(
+    p: &Element,
+    ctx: &SlideCtx,
+    base: Style,
+    paragraph: &SourceLocator,
+) -> Vec<Inline> {
     let mut out: Vec<Inline> = Vec::new();
+    let mut run_index = 0u32;
+    let mut normalized_offset = 0u32;
     for child in p.child_elems() {
         if child.ns.as_deref().is_none_or(|n| n != ns::A) {
             continue;
         }
         match child.local.as_str() {
-            "r" | "fld" => {
+            "r" => {
                 let rpr = child.find(ns::A, "rPr");
-                let text =
-                    clean_text(&child.find(ns::A, "t").map(|t| t.text()).unwrap_or_default());
+                let original_text = child.find(ns::A, "t").map(|t| t.text()).unwrap_or_default();
+                let mut run_path = paragraph.path.clone();
+                run_path.push(run_index);
+                run_index += 1;
+                let mut source = ctx.source.borrow_mut();
+                let run_locator = source.push(
+                    ctx.base_part,
+                    SourceNodeKind::Run,
+                    child.attr(ns::A, "id").map(str::to_string),
+                    None,
+                    run_path,
+                    Some(original_text.clone()),
+                );
+                source.map.nodes.last_mut().unwrap().metadata =
+                    Some(SourceMetadata::PptxRun { properties: rpr.map(native_element) });
+                let text = clean_text(&original_text);
                 if text.is_empty() {
                     continue;
                 }
+                let start = normalized_offset;
+                normalized_offset += text.len() as u32;
+                source.map.projections.push(TextProjection {
+                    target: NormalizedTextRange {
+                        paragraph: paragraph.clone(),
+                        role: NormalizedTextRole::Content,
+                        start,
+                        end: normalized_offset,
+                    },
+                    origin: ProjectionOrigin::Direct { source: run_locator },
+                });
                 let style = match rpr {
                     Some(rpr) => cascade::rpr_delta(rpr).apply(base),
                     None => base,
@@ -537,20 +881,50 @@ fn parse_para_inlines(p: &Element, ctx: &SlideCtx, base: Style) -> Vec<Inline> {
                     None => out.push(inline),
                 }
             }
-            "br" => out.push(Inline::LineBreak),
+            "br" => {
+                out.push(Inline::LineBreak);
+                normalized_offset += 1;
+            }
             _ => {}
         }
     }
     out
 }
 
+fn native_element(element: &Element) -> NativeElement {
+    NativeElement {
+        namespace: element.ns.as_deref().map(str::to_string),
+        name: element.local.clone(),
+        attributes: element
+            .attrs
+            .iter()
+            .map(|attribute| NativeAttribute {
+                namespace: attribute.ns.as_deref().map(str::to_string),
+                name: attribute.local.clone(),
+                value: attribute.value.clone(),
+            })
+            .collect(),
+        children: element
+            .children
+            .iter()
+            .map(|child| match child {
+                crate::package::xml::Node::Elem(element) => {
+                    NativeNode::Element(native_element(element))
+                }
+                crate::package::xml::Node::Text(text) => NativeNode::Text(text.clone()),
+            })
+            .collect(),
+    }
+}
+
 fn parse_graphic_frame(
     frame: &Element,
     ctx: &SlideCtx,
+    shape: &SourceLocator,
     blocks: &mut Vec<Block>,
 ) -> Result<(), ConvertError> {
     if let Some(tbl) = frame.first_descendant(ns::A, "tbl") {
-        parse_table(tbl, ctx, blocks)?;
+        parse_table(tbl, ctx, shape, blocks)?;
         return Ok(());
     }
     // Embedded OLE objects: retain identity, media type, and payload.
@@ -602,12 +976,18 @@ fn parse_graphic_frame(
 
 /// DrawingML slide table: origins carry `gridSpan`/`rowSpan`; merged
 /// continuation cells (`hMerge`/`vMerge`) consume covered positions.
-fn parse_table(tbl: &Element, ctx: &SlideCtx, blocks: &mut Vec<Block>) -> Result<(), ConvertError> {
+fn parse_table(
+    tbl: &Element,
+    ctx: &SlideCtx,
+    shape: &SourceLocator,
+    blocks: &mut Vec<Block>,
+) -> Result<(), ConvertError> {
     let header_rows = usize::from(
         tbl.find(ns::A, "tblPr")
             .is_some_and(|p| matches!(p.attr(ns::A, "firstRow"), Some("1") | Some("true"))),
     );
     let mut builder = GridBuilder::new();
+    let mut body_index = 0u32;
     for tr in tbl.find_all(ns::A, "tr") {
         builder.next_row();
         for tc in tr.find_all(ns::A, "tc") {
@@ -623,7 +1003,9 @@ fn parse_table(tbl: &Element, ctx: &SlideCtx, blocks: &mut Vec<Block>) -> Result
                 tc.attr(ns::A, "rowSpan").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
             let mut cell_blocks = Vec::new();
             if let Some(tx) = tc.find(ns::A, "txBody") {
-                parse_text_body(tx, ctx, None, &mut cell_blocks)?;
+                let text_body = record_text_body(ctx, shape, body_index);
+                body_index += 1;
+                parse_text_body(tx, ctx, None, &text_body, &mut cell_blocks)?;
             }
             builder.place(Cell::spanning(cell_blocks, col_span, row_span))?;
         }
@@ -635,4 +1017,103 @@ fn parse_table(tbl: &Element, ctx: &SlideCtx, blocks: &mut Vec<Block>) -> Result
     table.header_rows = resolve_header_rows(&table, header_rows);
     blocks.push(Block::Table(table));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn pptx(slide: &str) -> Vec<u8> {
+        let presentation = r#"<p:presentation
+            xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <p:sldIdLst><p:sldId id="407" r:id="rId7"/></p:sldIdLst>
+        </p:presentation>"#;
+        let rels = r#"<Relationships
+            xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId7"
+                Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
+                Target="slides/custom.xml"/>
+        </Relationships>"#;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("ppt/presentation.xml", presentation),
+            ("ppt/_rels/presentation.xml.rels", rels),
+            ("ppt/slides/custom.xml", slide),
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(body.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn native_evidence_retains_pptx_slide_shape_text_body_paragraph_and_runs() {
+        let slide = r#"<p:sld
+            xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <p:cSld><p:spTree><p:sp>
+                <p:nvSpPr><p:cNvPr id="12" name="Customer title"/></p:nvSpPr>
+                <p:txBody><a:bodyPr/><a:lstStyle/>
+                    <a:p>
+                        <a:r><a:t xml:space="preserve"> First </a:t></a:r>
+                        <a:r><a:t>second</a:t></a:r>
+                    </a:p>
+                    <a:p><a:r><a:t>third</a:t></a:r></a:p>
+                </p:txBody>
+            </p:sp></p:spTree></p:cSld>
+        </p:sld>"#;
+        let parsed = parse_with_source(&pptx(slide)).unwrap();
+        let nodes = &parsed.source.nodes;
+
+        assert_eq!(nodes.len(), 8);
+        assert_eq!(nodes[0].locator.kind, SourceNodeKind::Slide);
+        assert_eq!(nodes[0].locator.part, "ppt/slides/custom.xml");
+        assert_eq!(nodes[0].locator.native_id.as_deref(), Some("407"));
+        assert_eq!(nodes[0].locator.path, [0]);
+
+        assert_eq!(nodes[1].locator.kind, SourceNodeKind::Shape);
+        assert_eq!(nodes[1].locator.native_id.as_deref(), Some("12"));
+        assert_eq!(nodes[1].locator.native_name.as_deref(), Some("Customer title"));
+        assert_eq!(nodes[1].locator.path, [0, 0]);
+
+        assert_eq!(nodes[2].locator.kind, SourceNodeKind::TextBody);
+        assert_eq!(nodes[2].locator.path, [0, 0, 0]);
+        assert_eq!(nodes[3].locator.kind, SourceNodeKind::Paragraph);
+        assert_eq!(nodes[3].locator.path, [0, 0, 0, 0]);
+        assert_eq!(nodes[3].text.as_deref(), Some(" First second"));
+        assert_eq!(nodes[4].locator.kind, SourceNodeKind::Run);
+        assert_eq!(nodes[4].locator.path, [0, 0, 0, 0, 0]);
+        assert_eq!(nodes[4].text.as_deref(), Some(" First "));
+        assert_eq!(nodes[5].locator.path, [0, 0, 0, 0, 1]);
+        assert_eq!(nodes[5].text.as_deref(), Some("second"));
+        assert_eq!(nodes[6].locator.kind, SourceNodeKind::Paragraph);
+        assert_eq!(nodes[6].locator.path, [0, 0, 0, 1]);
+        assert_eq!(nodes[7].text.as_deref(), Some("third"));
+    }
+
+    #[test]
+    fn native_pptx_evidence_is_deterministic_and_normalized_parse_is_unchanged() {
+        let slide = r#"<p:sld
+            xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <p:cSld><p:spTree><p:sp>
+                <p:nvSpPr><p:cNvPr id="2" name="Body"/></p:nvSpPr>
+                <p:txBody><a:p><a:r><a:t>hello</a:t></a:r></a:p></p:txBody>
+            </p:sp></p:spTree></p:cSld>
+        </p:sld>"#;
+        let bytes = pptx(slide);
+        let first = parse_with_source(&bytes).unwrap();
+        let second = parse_with_source(&bytes).unwrap();
+        let ordinary = parse(&bytes).unwrap();
+
+        let first_locators: Vec<_> =
+            first.source.nodes.iter().map(|node| node.locator.clone()).collect();
+        let second_locators: Vec<_> =
+            second.source.nodes.iter().map(|node| node.locator.clone()).collect();
+        assert_eq!(first_locators, second_locators);
+        assert_eq!(format!("{:?}", first.document), format!("{:?}", ordinary));
+    }
 }

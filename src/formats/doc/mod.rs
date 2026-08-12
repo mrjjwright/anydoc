@@ -53,6 +53,8 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     let ccp_mcr = get_u32(&word_doc, 0x58).unwrap_or(0) as usize;
     let ccp_atn = get_u32(&word_doc, 0x5C).unwrap_or(0) as usize;
     let ccp_edn = get_u32(&word_doc, 0x60).unwrap_or(0) as usize;
+    let ccp_txbx = get_u32(&word_doc, 0x64).unwrap_or(0) as usize;
+    let ccp_hdr_txbx = get_u32(&word_doc, 0x68).unwrap_or(0) as usize;
     let fc_clx = get_u32(&word_doc, 0x1A2).unwrap_or(0) as usize;
     let lcb_clx = get_u32(&word_doc, 0x1A6).unwrap_or(0) as usize;
 
@@ -61,7 +63,8 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     } else {
         (legacy_single_piece(&word_doc), Vec::new())
     };
-    let total_cp = ccp_text + ccp_ftn + ccp_hdd + ccp_mcr + ccp_atn + ccp_edn;
+    let total_cp =
+        ccp_text + ccp_ftn + ccp_hdd + ccp_mcr + ccp_atn + ccp_edn + ccp_txbx + ccp_hdr_txbx;
     // Compressed (8-bit) piece text decodes in the document's ANSI code
     // page: FibBase.lid, or FibRgW97.lidFE when fFarEast is set.
     let lid = if flags & 0x4000 != 0 {
@@ -114,7 +117,33 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
         data,
         assets: std::cell::RefCell::new(AssetSink::new()),
     };
-    let blocks = assembler.build_blocks(0, main_end)?;
+    let mut blocks = assembler.build_blocks(0, main_end)?;
+    // Word stores the remaining stories consecutively after the main story.
+    // Footnotes and endnotes have their own typed model below. Headers,
+    // annotations and text boxes are appended with explicit story headings so
+    // the convenience read has the same complete corpus as WordExtractor.
+    let story_lengths = [
+        ("Headers and footers", ccp_hdd, ccp_text + ccp_ftn),
+        ("Annotations", ccp_atn, ccp_text + ccp_ftn + ccp_hdd + ccp_mcr),
+        ("Text boxes", ccp_txbx, ccp_text + ccp_ftn + ccp_hdd + ccp_mcr + ccp_atn + ccp_edn),
+        (
+            "Header text boxes",
+            ccp_hdr_txbx,
+            ccp_text + ccp_ftn + ccp_hdd + ccp_mcr + ccp_atn + ccp_edn + ccp_txbx,
+        ),
+    ];
+    for (label, length, base) in story_lengths {
+        if length == 0 {
+            continue;
+        }
+        let lo = assembler.text.index_of_cp(base);
+        let hi = assembler.text.index_of_cp(base + length);
+        let story = assembler.build_blocks(lo, hi)?;
+        if !story.is_empty() {
+            blocks.push(Block::heading(6, vec![Inline::plain(label)]));
+            blocks.extend(story);
+        }
+    }
     let mut notes = Vec::new();
     for (lo, hi, id, kind) in note_ranges {
         let lo = lo.min(assembler.text.chars.len());
