@@ -459,6 +459,25 @@ test('spreadsheet existing-workbook layout operations use reader locators', asyn
   assert.equal(a1.metadata.style.wrapText, true)
 })
 
+test('remaining Glinda callers: tables, hide, compare, extract, unicode write', () => {
+  const tables = toDocumentWithSource(readFileSync(new URL('../tests/fixtures/docx/handmade-tables.docx', import.meta.url)), 'docx')
+  assert.ok(tables.document.blocks.some((block) => block.kind === 'table'))
+  const pptx = readFileSync(new URL('../tests/fixtures/pptx/pres.pptx', import.meta.url))
+  const same = pptxCompare(pptx, pptx, 'a.pptx', 'a.pptx')
+  assert.equal(same.changedSlides, 0)
+  const metrics = pptxProductionMetrics(pptx, 'pres.pptx')
+  assert.ok(metrics.totalSlides > 0)
+  const parsed = toDocumentWithSource(pptx, 'pptx')
+  const shape = parsed.nodes.find((node) => node.locator.kind === 'shape')
+  const hidden = applyEdits(pptx, [{ operation: 'pptxSetShapeHidden', locator: shape.locator, hidden: true }])
+  assert.ok(hidden.bytes.length > 0)
+  const built = xlsxBuild({ sheets: [{ name: 'Data', rows: [{ cells: [{ text: 'A' }] }] }] })
+  const sheet = toDocumentWithSource(built, 'xlsx').nodes.find((node) => node.locator.kind === 'sheet')
+  const written = xlsxSetStringAt(built, sheet.locator, 'A2', '글린다')
+  const reopened = toDocumentWithSource(written.bytes, 'xlsx')
+  assert.ok(reopened.nodes.some((node) => String(node.metadata?.displayedValue ?? '').includes('글린다')))
+})
+
 test('format detection reads content, extension, and path', async () => {
   assert.equal(formatFromBytes(await readFile(RICH)), 'docx')
   // CSV carries no signature: only the extension names it.
