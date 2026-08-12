@@ -459,6 +459,11 @@ test('spreadsheet existing-workbook layout operations use reader locators', asyn
   assert.equal(a1.metadata.style.wrapText, true)
 })
 
+test('blank PowerPoint creation returns a package', () => {
+  const bytes = binding.pptxCreateBlank()
+  assert.ok(bytes.length > 100)
+})
+
 test('remaining Glinda callers: tables, hide, compare, extract, unicode write', () => {
   const tables = toDocumentWithSource(readFileSync(new URL('../tests/fixtures/docx/handmade-tables.docx', import.meta.url)), 'docx')
   assert.ok(tables.document.blocks.some((block) => block.kind === 'table'))

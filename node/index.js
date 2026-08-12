@@ -732,6 +732,7 @@ module.exports.pptxChartText = nativeBinding.pptxChartText
 module.exports.pptxClearCharacterSpacing = nativeBinding.pptxClearCharacterSpacing
 module.exports.pptxCompactSlidePartNames = nativeBinding.pptxCompactSlidePartNames
 module.exports.pptxCompare = nativeBinding.pptxCompare
+module.exports.pptxCreateBlank = nativeBinding.pptxCreateBlank
 module.exports.pptxCreateImageDeck = nativeBinding.pptxCreateImageDeck
 module.exports.pptxDeleteShape = nativeBinding.pptxDeleteShape
 module.exports.pptxDuplicateSlide = nativeBinding.pptxDuplicateSlide

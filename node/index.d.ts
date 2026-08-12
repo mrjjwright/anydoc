@@ -398,6 +398,9 @@ export interface PptxComparison {
   slides: Array<PptxSlideDiff>
 }
 
+/** Create an empty one-slide presentation. */
+export declare function pptxCreateBlank(): Uint8Array
+
 /** Create one full-slide PNG picture per input image. */
 export declare function pptxCreateImageDeck(pngSlides: Array<Uint8Array>, widthEmu: number, heightEmu: number): Uint8Array
 

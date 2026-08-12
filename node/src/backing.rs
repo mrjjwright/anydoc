@@ -1490,6 +1490,14 @@ pub fn pptx_replace_chart_text(
         .map_err(native_error)
 }
 
+/// Create an empty one-slide presentation.
+#[napi]
+pub fn pptx_create_blank() -> Result<Uint8Array> {
+    anydoc::office_create::pptx_create_blank()
+        .map(Into::into)
+        .map_err(native_error)
+}
+
 /// Create one full-slide PNG picture per input image.
 #[napi]
 pub fn pptx_create_image_deck(
