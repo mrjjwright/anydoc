@@ -163,6 +163,15 @@ pub enum SourceMetadata {
     },
     /// Native and slide-resolved drawing facts for one PPTX shape.
     PptxShape(PptxShapeSource),
+    /// Counts and type of one existing PowerPoint chart.
+    PptxChart {
+        /// DrawingML chart type, such as `barChart`.
+        chart_type: String,
+        /// How many category slots the chart already has.
+        category_count: u32,
+        /// How many series the chart already has.
+        series_count: u32,
+    },
     /// Native relationship behind one PPTX picture.
     PptxImage {
         /// Relationship id used by `a:blip/@r:embed` or `@r:link`.
@@ -462,4 +471,6 @@ pub enum SourceNodeKind {
     Paragraph,
     /// A native text run within a paragraph.
     Run,
+    /// An editable PowerPoint chart part.
+    Chart,
 }

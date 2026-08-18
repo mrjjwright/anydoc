@@ -99,6 +99,333 @@ pub fn pptx_replace_chart_text(
     })
 }
 
+/// One series in a chart-data fill.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PptxChartSeriesFill {
+    /// Series name written into the existing series slot.
+    pub name: String,
+    /// Values, one per category.
+    pub values: Vec<f64>,
+}
+
+const FILLABLE_CHART_TYPES: &[&str] = &[
+    "barChart",
+    "bar3DChart",
+    "lineChart",
+    "line3DChart",
+    "pieChart",
+    "pie3DChart",
+    "doughnutChart",
+    "areaChart",
+    "area3DChart",
+    "radarChart",
+    "ofPieChart",
+];
+
+/// DrawingML chart type of a chart part, when it is one Glinda can fill.
+pub fn chart_type_of(xml: &str) -> Option<&'static str> {
+    FILLABLE_CHART_TYPES.iter().copied().find(|name| xml.contains(&format!("<c:{name}")))
+}
+
+/// How many `<c:ser>` blocks the chart already has.
+pub fn chart_series_count(xml: &str) -> u32 {
+    xml.matches("<c:ser>").count() as u32
+}
+
+/// How many category cache points the first series already has.
+pub fn chart_category_count(xml: &str) -> u32 {
+    first_series(xml)
+        .and_then(|ser| first_tagged_block(ser, "c:cat"))
+        .and_then(|cat| first_cache(cat))
+        .map(cache_point_count)
+        .unwrap_or(0)
+}
+
+/// Replace categories and series values of an existing chart.
+///
+/// Keeps chart type, style, series formatting and package relationships. Updates
+/// the chart cache and, when present, the matching embedded workbook cells.
+pub fn pptx_fill_chart(
+    bytes: &[u8],
+    locator: &SourceLocator,
+    categories: &[String],
+    series: &[PptxChartSeriesFill],
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if locator.format != "pptx"
+        || locator.kind != SourceNodeKind::Chart
+        || !locator.part.starts_with("ppt/charts/")
+    {
+        return Err(ConvertError::Unsupported(
+            "chart fill requires a reader-produced PPTX chart locator".into(),
+        ));
+    }
+    if categories.is_empty() || series.is_empty() {
+        return Err(ConvertError::Unsupported("chart fill needs categories and series".into()));
+    }
+    if series.iter().any(|one| one.values.len() != categories.len()) {
+        return Err(ConvertError::Unsupported(
+            "each series must have one value for every category".into(),
+        ));
+    }
+    let original = archive_parts(bytes)?;
+    let xml = text_part(&original, &locator.part)?;
+    let chart_type = chart_type_of(xml)
+        .ok_or_else(|| ConvertError::Unsupported("that chart type cannot be filled".into()))?;
+    let series_count = chart_series_count(xml);
+    let category_count = chart_category_count(xml);
+    if series.len() as u32 > series_count {
+        return Err(ConvertError::Unsupported(format!(
+            "that chart has {series_count} series; {} series does not fit",
+            series.len()
+        )));
+    }
+    if categories.len() as u32 > category_count {
+        return Err(ConvertError::Unsupported(format!(
+            "that chart has {category_count} categories; {} categories does not fit",
+            categories.len()
+        )));
+    }
+    let style = chart_style(xml);
+    let filled = fill_chart_xml(xml, categories, series)?;
+    if chart_type_of(&filled) != Some(chart_type) {
+        return Err(ConvertError::malformed("filling the chart changed its type"));
+    }
+    if chart_style(&filled) != style {
+        return Err(ConvertError::malformed("filling the chart changed its style"));
+    }
+    let mut changes = BTreeMap::from([(locator.part.clone(), filled.into_bytes())]);
+    if let Some(embedding) = chart_embedding_part(&locator.part, &original) {
+        if !embedding.ends_with(".xlsx") {
+            return Err(ConvertError::Unsupported(format!(
+                "the embedded chart workbook {embedding} is not an xlsx package"
+            )));
+        }
+        let workbook = original
+            .get(&embedding)
+            .ok_or_else(|| ConvertError::MissingPart { part: embedding.clone() })?;
+        changes.insert(embedding, fill_embedded_chart_workbook(workbook, categories, series)?);
+    }
+    finish_changes(bytes, changes, "addressed chart data fill")
+}
+
+fn chart_style(xml: &str) -> Option<String> {
+    let start = xml.find("<c:style")?;
+    let rest = &xml[start..];
+    let val = rest.find("val=\"").map(|at| at + 5)?;
+    let end = rest[val..].find('"')?;
+    Some(rest[val..val + end].to_string())
+}
+
+fn first_series(xml: &str) -> Option<&str> {
+    let start = xml.find("<c:ser>")?;
+    let end = xml[start..].find("</c:ser>")? + start + "</c:ser>".len();
+    Some(&xml[start..end])
+}
+
+fn first_tagged_block<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)?;
+    let end = xml[start..].find(&close)? + start + close.len();
+    Some(&xml[start..end])
+}
+
+fn first_cache(xml: &str) -> Option<&str> {
+    ["c:strCache", "c:strLit", "c:numCache", "c:numLit"]
+        .into_iter()
+        .find_map(|tag| first_tagged_block(xml, tag))
+}
+
+fn cache_point_count(cache: &str) -> u32 {
+    if let Some(at) = cache.find("<c:ptCount") {
+        let rest = &cache[at..];
+        if let Some(val) = rest.find("val=\"") {
+            let start = val + 5;
+            if let Some(end) = rest[start..].find('"') {
+                if let Ok(count) = rest[start..start + end].parse::<u32>() {
+                    return count;
+                }
+            }
+        }
+    }
+    cache.matches("<c:pt ").count() as u32
+}
+
+fn fill_chart_xml(
+    xml: &str,
+    categories: &[String],
+    series: &[PptxChartSeriesFill],
+) -> Result<String, ConvertError> {
+    let last_row = 1 + categories.len();
+    let mut output = String::new();
+    let mut cursor = 0;
+    let mut series_index = 0usize;
+    while let Some(relative) = xml[cursor..].find("<c:ser>") {
+        let start = cursor + relative;
+        output.push_str(&xml[cursor..start]);
+        let end = xml[start..]
+            .find("</c:ser>")
+            .map(|at| start + at + "</c:ser>".len())
+            .ok_or_else(|| ConvertError::malformed("chart series is not closed"))?;
+        let mut ser = xml[start..end].to_string();
+        if let Some(next) = series.get(series_index) {
+            ser = replace_named_cache(&ser, "c:tx", &[xml_escape(&next.name)])?;
+            ser = replace_named_cache(
+                &ser,
+                "c:cat",
+                &categories.iter().map(|v| xml_escape(v)).collect::<Vec<_>>(),
+            )?;
+            ser = replace_named_cache(
+                &ser,
+                "c:val",
+                &next.values.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+            )?;
+            ser = rewrite_series_formulas(&ser, last_row, series_index);
+        }
+        output.push_str(&ser);
+        cursor = end;
+        series_index += 1;
+    }
+    output.push_str(&xml[cursor..]);
+    Ok(output)
+}
+
+fn replace_named_cache(xml: &str, owner: &str, values: &[String]) -> Result<String, ConvertError> {
+    let Some(owner_xml) = first_tagged_block(xml, owner) else {
+        return Ok(xml.to_string());
+    };
+    let Some(cache) = first_cache(owner_xml) else {
+        return Ok(xml.to_string());
+    };
+    let cache_start = xml
+        .find(cache)
+        .ok_or_else(|| ConvertError::malformed("chart cache could not be located"))?;
+    let rebuilt = rebuild_cache(cache, values);
+    Ok(replace_range(xml, cache_start, cache_start + cache.len(), &rebuilt))
+}
+
+fn rebuild_cache(cache: &str, values: &[String]) -> String {
+    let tag = if cache.starts_with("<c:num") { "c:numCache" } else { "c:strCache" };
+    let format = first_tagged_block(cache, "c:formatCode").unwrap_or("");
+    let mut out = format!("<{tag}>");
+    out.push_str(format);
+    out.push_str(&format!("<c:ptCount val=\"{}\"/>", values.len()));
+    for (idx, value) in values.iter().enumerate() {
+        out.push_str(&format!("<c:pt idx=\"{idx}\"><c:v>{value}</c:v></c:pt>"));
+    }
+    out.push_str(&format!("</{tag}>"));
+    out
+}
+
+fn rewrite_series_formulas(xml: &str, last_row: usize, series_index: usize) -> String {
+    let column = column_letters(series_index + 1);
+    let mut output = xml.to_string();
+    if let Some(cat) = first_tagged_block(&output, "c:cat") {
+        if let Some(updated) = rewrite_formula_in(cat, last_row, "A") {
+            output = output.replacen(cat, &updated, 1);
+        }
+    }
+    if let Some(val) = first_tagged_block(&output, "c:val") {
+        if let Some(updated) = rewrite_formula_in(val, last_row, &column) {
+            output = output.replacen(val, &updated, 1);
+        }
+    }
+    output
+}
+
+fn rewrite_formula_in(xml: &str, last_row: usize, column: &str) -> Option<String> {
+    let start = xml.find("<c:f>")?;
+    let end = xml[start..].find("</c:f>")? + start;
+    let formula = &xml[start + 5..end];
+    let Some((sheet, _)) = formula.split_once('!') else {
+        return None;
+    };
+    let start_row = formula
+        .rsplit('$')
+        .next()
+        .and_then(|v| {
+            v.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>().parse::<usize>().ok()
+        })
+        .unwrap_or(2);
+    let rewritten = format!("{sheet}!${column}${start_row}:${column}${last_row}");
+    Some(replace_range(xml, start + 5, end, &rewritten))
+}
+
+fn column_letters(mut index: usize) -> String {
+    let mut letters = String::new();
+    loop {
+        letters.insert(0, (b'A' + (index % 26) as u8) as char);
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    letters
+}
+
+fn chart_embedding_part(chart_part: &str, parts: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    let name = chart_part.rsplit('/').next()?;
+    let rels_part = format!("ppt/charts/_rels/{name}.rels");
+    let rels = std::str::from_utf8(parts.get(&rels_part)?).ok()?;
+    let target_at = rels.find("Target=\"")?;
+    let rest = &rels[target_at + 8..];
+    let end = rest.find('"')?;
+    let target = rest[..end].replace("../", "ppt/");
+    if target.contains("embeddings/") { Some(target) } else { None }
+}
+
+fn fill_embedded_chart_workbook(
+    workbook: &[u8],
+    categories: &[String],
+    series: &[PptxChartSeriesFill],
+) -> Result<Vec<u8>, ConvertError> {
+    let parsed = crate::formats::parse_with_source(workbook, crate::Format::Excel)?;
+    let sheet = parsed
+        .source
+        .nodes
+        .iter()
+        .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+        .ok_or_else(|| ConvertError::malformed("embedded chart workbook has no sheet"))?;
+    let mut current = workbook.to_vec();
+    for (index, one) in series.iter().enumerate() {
+        let address = format!("{}1", column_letters(index + 1));
+        current = crate::spreadsheet::xlsx_edit_cell_at(
+            &current,
+            &sheet.locator,
+            &address,
+            crate::spreadsheet::XlsxCellEdit::SetValue(crate::spreadsheet::XlsxValue::String(
+                one.name.clone(),
+            )),
+        )?
+        .0;
+    }
+    for (row, category) in categories.iter().enumerate() {
+        let address = format!("A{}", row + 2);
+        current = crate::spreadsheet::xlsx_edit_cell_at(
+            &current,
+            &sheet.locator,
+            &address,
+            crate::spreadsheet::XlsxCellEdit::SetValue(crate::spreadsheet::XlsxValue::String(
+                category.clone(),
+            )),
+        )?
+        .0;
+        for (col, one) in series.iter().enumerate() {
+            let address = format!("{}{}", column_letters(col + 1), row + 2);
+            current = crate::spreadsheet::xlsx_edit_cell_at(
+                &current,
+                &sheet.locator,
+                &address,
+                crate::spreadsheet::XlsxCellEdit::SetValue(crate::spreadsheet::XlsxValue::Number(
+                    one.values[row],
+                )),
+            )?
+            .0;
+        }
+    }
+    Ok(current)
+}
+
 fn text_element_ranges<'a>(xml: &'a str, tag: &str) -> Vec<(usize, usize, &'a str)> {
     let mut out = Vec::new();
     let mut cursor = 0;
@@ -2195,6 +2522,61 @@ mod tests {
                 .map(|v| v.part.as_str())
                 .collect::<Vec<_>>(),
             ["ppt/charts/chart1.xml"]
+        );
+    }
+
+    #[test]
+    fn fill_chart_updates_cache_and_keeps_type_and_style() {
+        let bytes = rewrite_archive_changes(&fixture(), &BTreeMap::from([
+            (
+                "ppt/slides/slide1.xml".into(),
+                br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><p:cSld><p:spTree><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="40" name="Conversion factors"/></p:nvGraphicFramePr><a:graphic><a:graphicData><c:chart r:id="rId9"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#.to_vec(),
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels".into(),
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>"#.to_vec(),
+            ),
+            (
+                "ppt/charts/chart1.xml".into(),
+                br#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:style val="2"/><c:chart><c:plotArea><c:barChart><c:barDir val="bar"/><c:ser><c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Old</c:v></c:pt></c:strCache></c:strRef></c:tx><c:spPr/><c:cat><c:strRef><c:f>Sheet1!$A$2:$A$4</c:f><c:strCache><c:ptCount val="3"/><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt><c:pt idx="2"><c:v>C</c:v></c:pt></c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>Sheet1!$B$2:$B$4</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="3"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#.to_vec(),
+            ),
+        ])).unwrap();
+        let chart = locator(&bytes, SourceNodeKind::Chart);
+        assert_eq!(chart.part, "ppt/charts/chart1.xml");
+        let (changed, ledger) = pptx_fill_chart(
+            &bytes,
+            &chart,
+            &["Design".into(), "Screen".into()],
+            &[PptxChartSeriesFill { name: "Q4".into(), values: vec![23.5, 16.9] }],
+        )
+        .unwrap();
+        let parts = archive_parts(&changed).unwrap();
+        let xml = std::str::from_utf8(&parts["ppt/charts/chart1.xml"]).unwrap();
+        assert!(xml.contains("<c:barChart>"));
+        assert!(xml.contains("<c:style val=\"2\"/>"));
+        assert!(xml.contains("<c:v>Design</c:v>"));
+        assert!(xml.contains("<c:v>Screen</c:v>"));
+        assert!(xml.contains("<c:v>Q4</c:v>"));
+        assert!(xml.contains("<c:v>23.5</c:v>"));
+        assert!(xml.contains("<c:spPr/>"));
+        assert_eq!(chart_type_of(xml), Some("barChart"));
+        assert_eq!(
+            ledger
+                .entries
+                .iter()
+                .filter(|entry| !entry.byte_identical)
+                .map(|entry| entry.part.as_str())
+                .collect::<Vec<_>>(),
+            ["ppt/charts/chart1.xml"]
+        );
+        assert!(
+            pptx_fill_chart(
+                &bytes,
+                &chart,
+                &["A".into(), "B".into(), "C".into(), "D".into()],
+                &[PptxChartSeriesFill { name: "Q4".into(), values: vec![1.0, 2.0, 3.0, 4.0] }],
+            )
+            .is_err()
         );
     }
 }

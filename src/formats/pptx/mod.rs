@@ -954,6 +954,42 @@ fn parse_graphic_frame(
         && let Some(rid) = chart_ref.attr_qualified(ns::R, "id")
         && let Some((part, bytes)) = ctx.rel_part(rid)?
     {
+        let xml = std::str::from_utf8(&bytes).unwrap_or("");
+        ctx.source.borrow_mut().push(
+            &part,
+            SourceNodeKind::Chart,
+            Some(part.rsplit('/').next().unwrap_or(&part).to_string()),
+            shape.native_name.clone(),
+            shape.path.clone(),
+            None,
+        );
+        ctx.source.borrow_mut().map.nodes.last_mut().unwrap().metadata =
+            Some(SourceMetadata::PptxChart {
+                chart_type: [
+                    "barChart",
+                    "bar3DChart",
+                    "lineChart",
+                    "line3DChart",
+                    "pieChart",
+                    "pie3DChart",
+                    "doughnutChart",
+                    "areaChart",
+                    "area3DChart",
+                    "radarChart",
+                    "ofPieChart",
+                ]
+                .into_iter()
+                .find(|name| xml.contains(&format!("<c:{name}")))
+                .unwrap_or("")
+                .to_string(),
+                category_count: xml
+                    .split("<c:cat>")
+                    .nth(1)
+                    .and_then(|rest| rest.split("</c:cat>").next())
+                    .map(|cat| cat.matches("<c:pt ").count() as u32)
+                    .unwrap_or(0),
+                series_count: xml.matches("<c:ser>").count() as u32,
+            });
         match parse_xml(&bytes) {
             Ok(root) => blocks.extend(crate::shared::drawingml::chart_blocks(&root)),
             Err(e) if e.is_fatal() => return Err(e),

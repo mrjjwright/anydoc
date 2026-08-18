@@ -6,22 +6,26 @@ use anydoc::model::{Block, CellSlot, SourceMetadata, SourceNodeKind, inlines_to_
 use anydoc::office_read::docx_tables;
 use anydoc::presentation::{pptx_set_shape_hidden, pptx_set_slide_hidden};
 use anydoc::spreadsheet::{
-    xlsx_build, xlsx_edit_cell_at, xlsx_ensure_table_rows, XlsxBuildCell, XlsxBuildSheet,
-    XlsxBuildWorkbook, XlsxCellEdit, XlsxValue,
+    XlsxBuildCell, XlsxBuildSheet, XlsxBuildWorkbook, XlsxCellEdit, XlsxValue, xlsx_build,
+    xlsx_edit_cell_at, xlsx_ensure_table_rows,
 };
 use anydoc::{Format, to_document_with_source};
 use std::path::Path;
 
 fn fixture(kind: &str, name: &str) -> Vec<u8> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(kind).join(name))
-        .unwrap()
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(kind).join(name),
+    )
+    .unwrap()
 }
 
 fn block_text(blocks: &[Block]) -> String {
     blocks
         .iter()
         .map(|block| match block {
-            Block::Heading { content, .. } | Block::Paragraph(content) => inlines_to_plain_text(content),
+            Block::Heading { content, .. } | Block::Paragraph(content) => {
+                inlines_to_plain_text(content)
+            }
             Block::Table(table) => table
                 .grid
                 .iter()
@@ -43,7 +47,9 @@ fn docx_table_extract_returns_visible_cell_text() {
     let bytes = fixture("docx", "handmade-tables.docx");
     let tables = docx_tables(&bytes).unwrap();
     assert!(!tables.is_empty(), "tables are extractable");
-    assert!(tables.iter().any(|table| table.iter().any(|row| row.iter().any(|cell| !cell.is_empty()))));
+    assert!(
+        tables.iter().any(|table| table.iter().any(|row| row.iter().any(|cell| !cell.is_empty())))
+    );
 }
 
 #[test]
@@ -62,8 +68,14 @@ fn xlsx_addressed_write_round_trips_unicode_and_numbers() {
         sheets: vec![XlsxBuildSheet {
             name: "Data".into(),
             rows: vec![
-                vec![XlsxBuildCell { value: Some(XlsxValue::String("Header".into())), ..Default::default() }],
-                vec![XlsxBuildCell { value: Some(XlsxValue::String("old".into())), ..Default::default() }],
+                vec![XlsxBuildCell {
+                    value: Some(XlsxValue::String("Header".into())),
+                    ..Default::default()
+                }],
+                vec![XlsxBuildCell {
+                    value: Some(XlsxValue::String("old".into())),
+                    ..Default::default()
+                }],
             ],
             ..Default::default()
         }],
@@ -71,12 +83,8 @@ fn xlsx_addressed_write_round_trips_unicode_and_numbers() {
     })
     .unwrap();
     let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
-    let sheet = parsed
-        .source
-        .nodes
-        .iter()
-        .find(|node| node.locator.kind == SourceNodeKind::Sheet)
-        .unwrap();
+    let sheet =
+        parsed.source.nodes.iter().find(|node| node.locator.kind == SourceNodeKind::Sheet).unwrap();
     let written = xlsx_edit_cell_at(
         &bytes,
         &sheet.locator,
@@ -96,20 +104,14 @@ fn xlsx_addressed_write_round_trips_unicode_and_numbers() {
 fn xlsx_ensure_table_rows_grows_a_named_table() {
     let bytes = fixture("xlsx", "sheet.xlsx");
     let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
-    let sheet = parsed
-        .source
-        .nodes
-        .iter()
-        .find(|node| node.locator.kind == SourceNodeKind::Sheet);
-    let table = parsed
-        .source
-        .nodes
-        .iter()
-        .find(|node| node.locator.kind == SourceNodeKind::Table);
+    let sheet = parsed.source.nodes.iter().find(|node| node.locator.kind == SourceNodeKind::Sheet);
+    let table = parsed.source.nodes.iter().find(|node| node.locator.kind == SourceNodeKind::Table);
     if let (Some(sheet), Some(table)) = (sheet, table) {
         let grown = xlsx_ensure_table_rows(&bytes, &sheet.locator, &table.locator, 2, 4).unwrap().0;
         let reopened = to_document_with_source(&grown, Format::Excel).unwrap();
-        assert!(reopened.source.nodes.iter().any(|node| node.locator.kind == SourceNodeKind::Table));
+        assert!(
+            reopened.source.nodes.iter().any(|node| node.locator.kind == SourceNodeKind::Table)
+        );
     }
 }
 
@@ -143,9 +145,11 @@ fn pptx_assets_are_extractable() {
 #[test]
 fn pptx_compare_and_metrics_use_native_evidence() {
     let bytes = fixture("pptx", "pres.pptx");
-    let metrics = anydoc::presentation_analysis::pptx_production_metrics(&bytes, "pres.pptx").unwrap();
+    let metrics =
+        anydoc::presentation_analysis::pptx_production_metrics(&bytes, "pres.pptx").unwrap();
     assert!(metrics.total_slides > 0);
-    let same = anydoc::presentation_analysis::pptx_compare(&bytes, &bytes, "a.pptx", "b.pptx").unwrap();
+    let same =
+        anydoc::presentation_analysis::pptx_compare(&bytes, &bytes, "a.pptx", "b.pptx").unwrap();
     assert_eq!(same.changed_slides, 0);
 }
 

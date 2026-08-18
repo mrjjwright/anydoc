@@ -70,6 +70,8 @@ export interface BatchEdit {
   paraIds?: Array<string>
   address?: string
   reference?: string
+  categories?: Array<string>
+  series?: Array<PptxChartSeriesFill>
 }
 
 export interface Block {
@@ -369,6 +371,11 @@ export interface ParagraphValue {
   text: string
 }
 
+export interface PptxChartSeriesFill {
+  name: string
+  values: Array<number>
+}
+
 /** Read addressable strings from chart rich text and string caches. */
 export declare function pptxChartText(bytes: Uint8Array): Array<PptxChartText>
 
@@ -409,6 +416,9 @@ export declare function pptxDeleteShape(bytes: Uint8Array, locator: SourceLocato
 export declare function pptxDuplicateSlide(bytes: Uint8Array, locator: SourceLocator, newSlideId: string, newSlideNumber: number): WriteResult
 
 export declare function pptxExpandShapeGeometry(bytes: Uint8Array, locator: SourceLocator, percent: number): WriteResult
+
+/** Fill categories and series of an existing editable chart. */
+export declare function pptxFillChart(bytes: Uint8Array, locator: SourceLocator, categories: Array<string>, series: Array<PptxChartSeriesFill>): WriteResult
 
 export declare function pptxImportSlide(bytes: Uint8Array, sourceBytes: Uint8Array, sourceSlide: SourceLocator): WriteResult
 
@@ -619,6 +629,9 @@ export interface SourceMetadata {
   listLevel?: number
   placeholderType?: string
   placeholderIndex?: string
+  chartType?: string
+  categoryCount?: number
+  seriesCount?: number
 }
 
 export interface SourceNode {
@@ -716,6 +729,24 @@ export interface WriteResult {
 }
 
 export declare function xlsxAddSheet(bytes: Uint8Array, workbook: SourceLocator, name: string): WriteResult
+
+export interface XlsxBatchCellEdit {
+  sheet: SourceLocator
+  address: string
+  text?: string
+  formula?: string
+  clear?: boolean
+  fillColor?: string
+  wrapText?: boolean
+}
+
+export interface XlsxBatchColumnWidth {
+  sheet: SourceLocator
+  column: number
+  width: number
+}
+
+export declare function xlsxBatchEdit(bytes: Uint8Array, cellEdits: Array<XlsxBatchCellEdit>, columnWidths: Array<XlsxBatchColumnWidth>): WriteResult
 
 export declare function xlsxBuild(spec: XlsxBuildWorkbook): Uint8Array
 

@@ -4,6 +4,7 @@ use crate::error::ConvertError;
 use crate::model::{SourceLocator, SourceNodeKind, SpreadsheetSheetVisibility};
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 
@@ -38,6 +39,551 @@ pub struct XlsxRichTextRun {
     pub text: String,
     /// Optional 8-digit ARGB font colour.
     pub font_color: Option<String>,
+}
+
+/// One cell in a batch write. Repeating an address keeps the last edit for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct XlsxBatchCellEdit {
+    /// Reader-produced worksheet locator.
+    pub sheet: SourceLocator,
+    /// Cell address such as `C12`.
+    pub address: String,
+    /// Mutation to apply.
+    pub edit: XlsxCellEdit,
+    /// Optional 8-digit ARGB solid fill.
+    pub fill_color: Option<String>,
+    /// Wrap the cell text.
+    pub wrap_text: bool,
+}
+
+/// One column width in a batch write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct XlsxBatchColumnWidth {
+    /// Reader-produced worksheet locator.
+    pub sheet: SourceLocator,
+    /// One-based column number.
+    pub column: u32,
+    /// Width in Excel character units.
+    pub width: f64,
+}
+
+/// Apply many cell and width edits while opening and writing the XLSX package once.
+///
+/// Every worksheet is re-serialised exactly once, however many cells it receives, so cost
+/// is linear in package size plus edit count rather than in cells multiplied by sheet size.
+pub fn xlsx_batch_edit(
+    bytes: &[u8],
+    cell_edits: &[XlsxBatchCellEdit],
+    column_widths: &[XlsxBatchColumnWidth],
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    let mut plans: BTreeMap<String, SheetBatchPlan> = BTreeMap::new();
+    let mut style_slots: BTreeMap<(Option<String>, bool), u32> = BTreeMap::new();
+    for item in cell_edits {
+        batch_sheet_part(&item.sheet, "batch cell editing")?;
+        let (row, column) = parse_address(&item.address)?;
+        let style_key = (item.fill_color.is_some() || item.wrap_text)
+            .then(|| (item.fill_color.clone(), item.wrap_text));
+        if let Some(key) = &style_key {
+            style_slots.insert(key.clone(), 0);
+        }
+        plans.entry(item.sheet.part.clone()).or_default().cells.push(PreparedBatchCellEdit {
+            address: item.address.clone(),
+            row,
+            column,
+            edit: item.edit.clone(),
+            style_key,
+            style_index: None,
+        });
+    }
+    for item in column_widths {
+        batch_sheet_part(&item.sheet, "batch column widths")?;
+        if item.column == 0 || item.column > 16_384 || !item.width.is_finite() || item.width <= 0.0
+        {
+            return Err(ConvertError::malformed("invalid XLSX column width"));
+        }
+        plans.entry(item.sheet.part.clone()).or_default().widths.insert(item.column, item.width);
+    }
+
+    let mut wanted: Vec<String> = plans.keys().cloned().collect();
+    if !style_slots.is_empty() {
+        wanted.push("xl/styles.xml".into());
+    }
+    let ArchiveSelection { names: part_names, mut parts } = archive_selected_parts(bytes, &wanted)?;
+
+    let mut changed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if !style_slots.is_empty() {
+        let mut styles = parts
+            .remove("xl/styles.xml")
+            .ok_or_else(|| ConvertError::MissingPart { part: "xl/styles.xml".into() })?;
+        for (key, slot) in &mut style_slots {
+            let (next, index) = append_cell_style(&styles, key.0.as_deref(), key.1)?;
+            styles = next;
+            *slot = index;
+        }
+        changed.insert("xl/styles.xml".into(), styles);
+    }
+    for (part, plan) in &mut plans {
+        for cell in &mut plan.cells {
+            cell.style_index = cell.style_key.as_ref().map(|key| style_slots[key]);
+        }
+        plan.cells.sort_by_key(|item| (item.row, item.column));
+        // A repeated address keeps its last edit, matching one-call-per-cell editing.
+        plan.cells.reverse();
+        plan.cells.dedup_by(|left, right| left.row == right.row && left.column == right.column);
+        plan.cells.reverse();
+        let sheet =
+            parts.get(part).ok_or_else(|| ConvertError::MissingPart { part: part.clone() })?;
+        changed.insert(part.clone(), rewrite_sheet_batch(sheet, &plan.cells, &plan.widths)?);
+    }
+    let output = replace_archive_parts_raw(bytes, &changed)?;
+    let entries = part_names
+        .into_iter()
+        .map(|part| PreservationEntry {
+            byte_identical: !changed.contains_key(&part),
+            reason: if changed.contains_key(&part) {
+                "batch spreadsheet edit".into()
+            } else {
+                String::new()
+            },
+            part,
+        })
+        .collect();
+    Ok((output, PreservationLedger { entries }))
+}
+
+fn batch_sheet_part(sheet: &SourceLocator, operation: &str) -> Result<(), ConvertError> {
+    if sheet.format != "xlsx"
+        || sheet.kind != SourceNodeKind::Sheet
+        || !sheet.part.starts_with("xl/worksheets/")
+    {
+        return Err(ConvertError::Unsupported(format!(
+            "{operation} requires reader-produced XLSX sheet locators"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+struct SheetBatchPlan {
+    cells: Vec<PreparedBatchCellEdit>,
+    widths: BTreeMap<u32, f64>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedBatchCellEdit {
+    address: String,
+    row: u32,
+    column: u32,
+    edit: XlsxCellEdit,
+    style_key: Option<(Option<String>, bool)>,
+    style_index: Option<u32>,
+}
+
+/// Style index a newly created cell inherits from its worksheet column.
+fn column_style(columns: &[(u32, u32, String)], column: u32) -> Option<&str> {
+    columns
+        .iter()
+        .find(|(min, max, _)| *min <= column && column <= *max)
+        .map(|(_, _, style)| style.as_str())
+}
+
+fn write_prepared_cell(
+    writer: &mut Writer<Vec<u8>>,
+    original: Option<&BytesStart<'_>>,
+    item: &PreparedBatchCellEdit,
+    columns: &[(u32, u32, String)],
+) -> Result<(), ConvertError> {
+    match (original, item.style_index) {
+        // The worksheet already holds this cell and the edit keeps whatever style it had.
+        (Some(start), None) => write_cell(writer, start, &item.address, &item.edit),
+        (Some(start), Some(style_index)) => write_cell(
+            writer,
+            &rewrite_reference_attr(start, b"s", &style_index.to_string()),
+            &item.address,
+            &item.edit,
+        ),
+        // A new cell takes the requested style, else the one its column supplies.
+        (None, style_index) => {
+            let mut start = BytesStart::new("c");
+            start.push_attribute(("r", item.address.as_str()));
+            let style = style_index
+                .map(|index| index.to_string())
+                .or_else(|| column_style(columns, item.column).map(str::to_string));
+            if let Some(style) = style {
+                start.push_attribute(("s", style.as_str()));
+            }
+            write_cell(writer, &start, &item.address, &item.edit)
+        }
+    }
+}
+
+/// Write whole rows that the worksheet does not contain yet, stopping before `before_row`.
+fn write_prepared_rows(
+    writer: &mut Writer<Vec<u8>>,
+    edits: &[PreparedBatchCellEdit],
+    cursor: &mut usize,
+    before_row: Option<u32>,
+    columns: &[(u32, u32, String)],
+) -> Result<(), ConvertError> {
+    while *cursor < edits.len() && before_row.is_none_or(|row| edits[*cursor].row < row) {
+        let row = edits[*cursor].row;
+        let mut start = BytesStart::new("row");
+        let row_text = row.to_string();
+        start.push_attribute(("r", row_text.as_str()));
+        writer.write_event(Event::Start(start))?;
+        write_prepared_cells_in_row(writer, edits, cursor, row, columns)?;
+        writer.write_event(Event::End(BytesEnd::new("row")))?;
+    }
+    Ok(())
+}
+
+fn write_prepared_cells_in_row(
+    writer: &mut Writer<Vec<u8>>,
+    edits: &[PreparedBatchCellEdit],
+    cursor: &mut usize,
+    row: u32,
+    columns: &[(u32, u32, String)],
+) -> Result<(), ConvertError> {
+    while *cursor < edits.len() && edits[*cursor].row == row {
+        write_prepared_cell(writer, None, &edits[*cursor], columns)?;
+        *cursor += 1;
+    }
+    Ok(())
+}
+
+/// Rewrite one worksheet, applying every cell edit and column width in a single pass.
+fn rewrite_sheet_batch(
+    xml: &[u8],
+    edits: &[PreparedBatchCellEdit],
+    widths: &BTreeMap<u32, f64>,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len() + edits.len() * 96));
+    let mut cursor = 0usize;
+    let mut in_sheet_data = false;
+    let mut in_cols = false;
+    let mut has_cols = false;
+    let mut current_row = None;
+    // Worksheet columns precede sheetData, so inherited styles are known before any cell.
+    let mut columns: Vec<(u32, u32, String)> = Vec::new();
+    let mut written_widths: BTreeMap<u32, ()> = BTreeMap::new();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) if start.name().as_ref() == b"cols" => {
+                has_cols = true;
+                in_cols = true;
+                writer.write_event(Event::Start(start))?;
+            }
+            Event::Empty(start) if start.name().as_ref() == b"cols" && !widths.is_empty() => {
+                has_cols = true;
+                writer.write_event(Event::Start(start))?;
+                write_remaining_columns(&mut writer, widths, &mut written_widths)?;
+                writer.write_event(Event::End(BytesEnd::new("cols")))?;
+            }
+            Event::Start(start) if in_cols && start.name().as_ref() == b"col" => {
+                record_column_style(&start, &mut columns);
+                writer.write_event(Event::Start(start))?;
+            }
+            Event::Empty(start) if in_cols && start.name().as_ref() == b"col" => {
+                record_column_style(&start, &mut columns);
+                let single =
+                    match (numeric_attribute(&start, b"min"), numeric_attribute(&start, b"max")) {
+                        (Some(min), Some(max)) if min == max => Some(min),
+                        _ => None,
+                    };
+                match single.and_then(|column| widths.get(&column).map(|width| (column, *width))) {
+                    Some((column, width)) => {
+                        writer.write_event(Event::Empty(column_with_width(&start, width)))?;
+                        written_widths.insert(column, ());
+                    }
+                    None => writer.write_event(Event::Empty(start))?,
+                }
+            }
+            Event::End(end) if end.name().as_ref() == b"cols" => {
+                write_remaining_columns(&mut writer, widths, &mut written_widths)?;
+                in_cols = false;
+                writer.write_event(Event::End(end))?;
+            }
+            Event::Start(start) if start.name().as_ref() == b"sheetData" => {
+                write_missing_cols(&mut writer, widths, &mut written_widths, &mut has_cols)?;
+                in_sheet_data = true;
+                writer.write_event(Event::Start(start))?;
+            }
+            Event::Empty(start) if start.name().as_ref() == b"sheetData" => {
+                write_missing_cols(&mut writer, widths, &mut written_widths, &mut has_cols)?;
+                writer.write_event(Event::Start(start))?;
+                write_prepared_rows(&mut writer, edits, &mut cursor, None, &columns)?;
+                writer.write_event(Event::End(BytesEnd::new("sheetData")))?;
+            }
+            Event::Start(start) if in_sheet_data && start.name().as_ref() == b"row" => {
+                let row = row_number(&start);
+                write_prepared_rows(&mut writer, edits, &mut cursor, Some(row), &columns)?;
+                current_row = Some(row);
+                writer.write_event(Event::Start(start))?;
+            }
+            // A self-closing row carries height and style, so grow it in place rather than
+            // emitting a second row element with the same number.
+            Event::Empty(start) if in_sheet_data && start.name().as_ref() == b"row" => {
+                let row = row_number(&start);
+                write_prepared_rows(&mut writer, edits, &mut cursor, Some(row), &columns)?;
+                if cursor < edits.len() && edits[cursor].row == row {
+                    writer.write_event(Event::Start(start))?;
+                    write_prepared_cells_in_row(&mut writer, edits, &mut cursor, row, &columns)?;
+                    writer.write_event(Event::End(BytesEnd::new("row")))?;
+                } else {
+                    writer.write_event(Event::Empty(start))?;
+                }
+            }
+            Event::Start(start)
+                if in_sheet_data && current_row.is_some() && start.name().as_ref() == b"c" =>
+            {
+                match cell_position(&start) {
+                    Some((row, column)) => {
+                        write_prepared_cells_before(
+                            &mut writer,
+                            edits,
+                            &mut cursor,
+                            row,
+                            column,
+                            &columns,
+                        )?;
+                        if matched_cell(edits, cursor, row, column) {
+                            skip_element(&mut reader)?;
+                            write_prepared_cell(
+                                &mut writer,
+                                Some(&start),
+                                &edits[cursor],
+                                &columns,
+                            )?;
+                            cursor += 1;
+                        } else {
+                            writer.write_event(Event::Start(start))?;
+                        }
+                    }
+                    None => writer.write_event(Event::Start(start))?,
+                }
+            }
+            Event::Empty(start)
+                if in_sheet_data && current_row.is_some() && start.name().as_ref() == b"c" =>
+            {
+                match cell_position(&start) {
+                    Some((row, column)) => {
+                        write_prepared_cells_before(
+                            &mut writer,
+                            edits,
+                            &mut cursor,
+                            row,
+                            column,
+                            &columns,
+                        )?;
+                        if matched_cell(edits, cursor, row, column) {
+                            write_prepared_cell(
+                                &mut writer,
+                                Some(&start),
+                                &edits[cursor],
+                                &columns,
+                            )?;
+                            cursor += 1;
+                        } else {
+                            writer.write_event(Event::Empty(start))?;
+                        }
+                    }
+                    None => writer.write_event(Event::Empty(start))?,
+                }
+            }
+            Event::End(end) if in_sheet_data && end.name().as_ref() == b"row" => {
+                if let Some(row) = current_row {
+                    write_prepared_cells_in_row(&mut writer, edits, &mut cursor, row, &columns)?;
+                }
+                current_row = None;
+                writer.write_event(Event::End(end))?;
+            }
+            Event::End(end) if end.name().as_ref() == b"sheetData" => {
+                write_prepared_rows(&mut writer, edits, &mut cursor, None, &columns)?;
+                in_sheet_data = false;
+                writer.write_event(Event::End(end))?;
+            }
+            Event::Eof => break,
+            event => writer.write_event(event)?,
+        }
+    }
+    if cursor != edits.len() {
+        return Err(ConvertError::malformed("batch spreadsheet edits were not fully applied"));
+    }
+    if written_widths.len() != widths.len() {
+        return Err(ConvertError::malformed("batch spreadsheet column widths were not applied"));
+    }
+    Ok(writer.into_inner())
+}
+
+fn matched_cell(edits: &[PreparedBatchCellEdit], cursor: usize, row: u32, column: u32) -> bool {
+    cursor < edits.len() && edits[cursor].row == row && edits[cursor].column == column
+}
+
+fn write_prepared_cells_before(
+    writer: &mut Writer<Vec<u8>>,
+    edits: &[PreparedBatchCellEdit],
+    cursor: &mut usize,
+    row: u32,
+    column: u32,
+    columns: &[(u32, u32, String)],
+) -> Result<(), ConvertError> {
+    while *cursor < edits.len() && edits[*cursor].row == row && edits[*cursor].column < column {
+        write_prepared_cell(writer, None, &edits[*cursor], columns)?;
+        *cursor += 1;
+    }
+    Ok(())
+}
+
+fn skip_element(reader: &mut Reader<&[u8]>) -> Result<(), ConvertError> {
+    let mut depth = 1usize;
+    while depth > 0 {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            Event::Eof => return Err(ConvertError::malformed("unterminated XLSX cell")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn row_number(start: &BytesStart<'_>) -> u32 {
+    numeric_attribute(start, b"r").unwrap_or(0)
+}
+
+fn cell_position(start: &BytesStart<'_>) -> Option<(u32, u32)> {
+    let reference = attribute_value(start, b"r")?;
+    parse_address(std::str::from_utf8(&reference).ok()?).ok()
+}
+
+/// Attribute value borrowed from the element, so hot-path lookups do not allocate.
+fn attribute_value<'a>(start: &'a BytesStart<'a>, name: &[u8]) -> Option<Cow<'a, [u8]>> {
+    start.attributes().flatten().find(|attr| attr.key.as_ref() == name).map(|attr| attr.value)
+}
+
+fn numeric_attribute(start: &BytesStart<'_>, name: &[u8]) -> Option<u32> {
+    let value = attribute_value(start, name)?;
+    std::str::from_utf8(&value).ok()?.parse().ok()
+}
+
+fn record_column_style(start: &BytesStart<'_>, columns: &mut Vec<(u32, u32, String)>) {
+    let Some(style) = attribute(start, b"style").and_then(|value| String::from_utf8(value).ok())
+    else {
+        return;
+    };
+    if let (Some(min), Some(max)) =
+        (numeric_attribute(start, b"min"), numeric_attribute(start, b"max"))
+    {
+        columns.push((min, max, style));
+    }
+}
+
+/// Set width on an existing column while keeping its style, visibility and outline.
+fn column_with_width(original: &BytesStart<'_>, width: f64) -> BytesStart<'static> {
+    let mut replacement = BytesStart::new("col");
+    for attr in original.attributes().flatten() {
+        if attr.key.as_ref() != b"width" && attr.key.as_ref() != b"customWidth" {
+            replacement.push_attribute(attr);
+        }
+    }
+    replacement.push_attribute(("width", width.to_string().as_str()));
+    replacement.push_attribute(("customWidth", "1"));
+    replacement
+}
+
+fn write_remaining_columns(
+    writer: &mut Writer<Vec<u8>>,
+    widths: &BTreeMap<u32, f64>,
+    written: &mut BTreeMap<u32, ()>,
+) -> Result<(), ConvertError> {
+    for (column, width) in widths {
+        if written.insert(*column, ()).is_none() {
+            write_column(writer, *column, *width)?;
+        }
+    }
+    Ok(())
+}
+
+/// Add the whole cols block when the worksheet has none and widths were requested.
+fn write_missing_cols(
+    writer: &mut Writer<Vec<u8>>,
+    widths: &BTreeMap<u32, f64>,
+    written: &mut BTreeMap<u32, ()>,
+    has_cols: &mut bool,
+) -> Result<(), ConvertError> {
+    if *has_cols || widths.is_empty() {
+        return Ok(());
+    }
+    *has_cols = true;
+    writer.write_event(Event::Start(BytesStart::new("cols")))?;
+    write_remaining_columns(writer, widths, written)?;
+    writer.write_event(Event::End(BytesEnd::new("cols")))?;
+    Ok(())
+}
+
+/// Part names of a package plus the bodies the caller asked for.
+struct ArchiveSelection {
+    names: Vec<String>,
+    parts: BTreeMap<String, Vec<u8>>,
+}
+
+/// Read part names once, decompressing only the parts the batch actually rewrites.
+fn archive_selected_parts(
+    bytes: &[u8],
+    wanted: &[String],
+) -> Result<ArchiveSelection, ConvertError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| {
+        ConvertError::malformed(format!("not a readable XLSX archive: {error}"))
+    })?;
+    let mut names = Vec::new();
+    let mut parts = BTreeMap::new();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(zip_error)?;
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name().to_string();
+        if wanted.contains(&name) {
+            let mut body = Vec::new();
+            file.read_to_end(&mut body)?;
+            parts.insert(name.clone(), body);
+        }
+        names.push(name);
+    }
+    names.sort();
+    Ok(ArchiveSelection { names, parts })
+}
+
+/// Replace parts while copying every untouched entry's stored bytes without recompressing.
+fn replace_archive_parts_raw(
+    bytes: &[u8],
+    replacements: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..input.len() {
+        let file = input.by_index_raw(index).map_err(zip_error)?;
+        let name = file.name().to_string();
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(file.compression())
+            .last_modified_time(file.last_modified().unwrap_or_default());
+        if file.is_dir() {
+            drop(file);
+            output.add_directory(name, options).map_err(zip_error)?;
+            continue;
+        }
+        match replacements.get(&name) {
+            Some(body) => {
+                drop(file);
+                output.start_file(name, options).map_err(zip_error)?;
+                output.write_all(body)?;
+            }
+            None => output.raw_copy_file(file).map_err(zip_error)?,
+        }
+    }
+    Ok(output.finish().map_err(zip_error)?.into_inner())
 }
 
 /// One cell in a newly built workbook.
@@ -1577,6 +2123,12 @@ fn rewrite_cell(
                 in_sheet_data = true;
                 writer.write_event(Event::Start(start.into_owned()))?;
             }
+            Event::Empty(start) if start.name().as_ref() == b"sheetData" && allow_insert => {
+                writer.write_event(Event::Start(start.to_owned()))?;
+                write_new_row(&mut writer, address, target_row, edit, inherited_style.as_deref())?;
+                writer.write_event(Event::End(BytesEnd::new("sheetData")))?;
+                found = true;
+            }
             Event::Start(start) if in_sheet_data && start.name().as_ref() == b"row" => {
                 let row = attribute(&start, b"r")
                     .and_then(|value| std::str::from_utf8(&value).ok()?.parse().ok())
@@ -2025,6 +2577,17 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    fn sheet_locator(bytes: &[u8]) -> SourceLocator {
+        to_document_with_source(bytes, Format::Excel)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .unwrap()
+            .locator
+    }
+
     fn locator(bytes: &[u8], address: &str) -> SourceLocator {
         to_document_with_source(bytes, Format::Excel)
             .unwrap()
@@ -2159,6 +2722,296 @@ mod tests {
         assert!(reopened.source.nodes.iter().any(|node| {
             matches!(&node.metadata, Some(SourceMetadata::Cell(cell)) if cell.address == "A3" && cell.raw_value == "7")
         }));
+    }
+
+    #[test]
+    fn batch_edit_writes_many_cells_and_widths_in_one_valid_package() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let sheet = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .unwrap()
+            .locator
+            .clone();
+        let edits = (1..=500)
+            .map(|row| XlsxBatchCellEdit {
+                sheet: sheet.clone(),
+                address: format!("C{row}"),
+                edit: XlsxCellEdit::SetValue(XlsxValue::String(format!("value {row}"))),
+                fill_color: None,
+                wrap_text: true,
+            })
+            .collect::<Vec<_>>();
+        let widths = vec![XlsxBatchColumnWidth { sheet, column: 3, width: 42.0 }];
+        let (output, ledger) = xlsx_batch_edit(&bytes, &edits, &widths).unwrap();
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 2);
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        assert!(reopened.source.nodes.iter().any(|node| {
+            node.locator.native_id.as_deref() == Some("C500")
+                && node.text.as_deref() == Some("value 500")
+        }));
+    }
+
+    #[test]
+    fn batch_edit_creates_first_cell_in_new_blank_sheet() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let workbook = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Workbook)
+            .unwrap();
+        let (bytes, _) = xlsx_add_sheet(&bytes, &workbook.locator, "Blank").unwrap();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let sheet = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.native_name.as_deref() == Some("Blank"))
+            .unwrap()
+            .locator
+            .clone();
+        let edits = vec![XlsxBatchCellEdit {
+            sheet,
+            address: "A1".into(),
+            edit: XlsxCellEdit::SetValue(XlsxValue::String("header".into())),
+            fill_color: None,
+            wrap_text: true,
+        }];
+        let (output, _) = xlsx_batch_edit(&bytes, &edits, &[]).unwrap();
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        assert!(reopened.source.nodes.iter().any(|node| node.text.as_deref() == Some("header")));
+    }
+
+    /// The real MQM report shape: 5 worksheets, 217 rows, 9 columns, styled header and
+    /// wrapped body cells, written in one batch call.
+    fn mqm_workload() -> (Vec<u8>, Vec<XlsxBatchCellEdit>, Vec<XlsxBatchColumnWidth>) {
+        const SHEETS: usize = 5;
+        const ROWS: u32 = 217;
+        const COLUMNS: u32 = 9;
+        let template = xlsx_build(&XlsxBuildWorkbook {
+            sheets: (0..SHEETS)
+                .map(|index| XlsxBuildSheet {
+                    name: format!("Sheet{}", index + 1),
+                    rows: vec![
+                        (0..COLUMNS)
+                            .map(|column| XlsxBuildCell {
+                                value: Some(XlsxValue::String(format!("Header {column}"))),
+                                style: Some(0),
+                                ..XlsxBuildCell::default()
+                            })
+                            .collect(),
+                    ],
+                    column_widths: vec![14.0; COLUMNS as usize],
+                    frozen_rows: 1,
+                    auto_filter: Some("A1:I218".into()),
+                    ..XlsxBuildSheet::default()
+                })
+                .collect(),
+            styles: vec![XlsxBuildStyle {
+                bold: true,
+                wrap_text: true,
+                ..XlsxBuildStyle::default()
+            }],
+        })
+        .unwrap();
+        let parsed = to_document_with_source(&template, Format::Excel).unwrap();
+        let sheets = parsed
+            .source
+            .nodes
+            .iter()
+            .filter(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .map(|node| node.locator.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(sheets.len(), SHEETS);
+        let mut cell_edits = Vec::new();
+        let mut column_widths = Vec::new();
+        for sheet in &sheets {
+            for column in 1..=COLUMNS {
+                column_widths.push(XlsxBatchColumnWidth {
+                    sheet: sheet.clone(),
+                    column,
+                    width: 12.0 + f64::from(column),
+                });
+            }
+            for row in 2..=(ROWS + 1) {
+                for column in 1..=COLUMNS {
+                    let address = format!("{}{row}", column_name(column as usize - 1));
+                    cell_edits.push(XlsxBatchCellEdit {
+                        sheet: sheet.clone(),
+                        address,
+                        edit: XlsxCellEdit::SetValue(XlsxValue::String(format!(
+                            "MQM finding {row}/{column} with enough prose to look like real segment text"
+                        ))),
+                        fill_color: if column == 1 { Some("FFEEEEEE".into()) } else { None },
+                        wrap_text: column > 1,
+                    });
+                }
+            }
+        }
+        assert_eq!(cell_edits.len(), SHEETS * ROWS as usize * COLUMNS as usize);
+        (template, cell_edits, column_widths)
+    }
+
+    #[test]
+    fn batch_edit_writes_the_real_mqm_workload_well_under_one_second() {
+        let (template, cell_edits, column_widths) = mqm_workload();
+        let started = std::time::Instant::now();
+        let (output, ledger) = xlsx_batch_edit(&template, &cell_edits, &column_widths).unwrap();
+        let elapsed = started.elapsed();
+        println!(
+            "MQM batch: {} cells, {} widths in {:?}",
+            cell_edits.len(),
+            column_widths.len(),
+            elapsed
+        );
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 6);
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        assert!(reopened.source.nodes.iter().any(|node| {
+            node.locator.native_id.as_deref() == Some("I218")
+                && node.text.as_deref().is_some_and(|text| text.starts_with("MQM finding 218/9"))
+        }));
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "MQM batch edit took {elapsed:?}, which is not well under one second"
+        );
+    }
+
+    /// Editing one address twice in a batch must leave one cell, not two, and keep the last
+    /// value, exactly as separate one-cell calls would.
+    #[test]
+    fn batch_edit_keeps_one_cell_and_the_last_value_for_a_repeated_address() {
+        let bytes = fixture();
+        let sheet = sheet_locator(&bytes);
+        let write = |text: &str| XlsxBatchCellEdit {
+            sheet: sheet.clone(),
+            address: "A2".into(),
+            edit: XlsxCellEdit::SetValue(XlsxValue::String(text.into())),
+            fill_color: None,
+            wrap_text: false,
+        };
+        let (output, _) = xlsx_batch_edit(&bytes, &[write("first"), write("second")], &[]).unwrap();
+        let xml =
+            String::from_utf8(archive_parts(&output).unwrap()["xl/worksheets/sheet1.xml"].clone())
+                .unwrap();
+        assert_eq!(xml.matches(r#"r="A2""#).count(), 1);
+        assert!(xml.contains("second"));
+        assert!(!xml.contains("first"));
+    }
+
+    /// A self-closing row carries height and style. Growing it must keep that row element
+    /// rather than emitting a second row with the same number.
+    #[test]
+    fn batch_edit_grows_a_self_closing_row_in_place() {
+        let bytes = fixture();
+        let sheet = sheet_locator(&bytes);
+        let with_empty_row = {
+            let xml = String::from_utf8(
+                archive_parts(&bytes).unwrap()["xl/worksheets/sheet1.xml"].clone(),
+            )
+            .unwrap()
+            .replace(
+                "</sheetData>",
+                r#"<row r="3" ht="30" customHeight="1"/><row r="9"><c r="A9"><v>9</v></c></row></sheetData>"#,
+            );
+            rewrite_archive_parts(&bytes, &[("xl/worksheets/sheet1.xml", xml.as_bytes())], None)
+                .unwrap()
+        };
+        let edits = vec![XlsxBatchCellEdit {
+            sheet,
+            address: "B3".into(),
+            edit: XlsxCellEdit::SetValue(XlsxValue::String("into empty row".into())),
+            fill_color: None,
+            wrap_text: false,
+        }];
+        let (output, _) = xlsx_batch_edit(&with_empty_row, &edits, &[]).unwrap();
+        let xml =
+            String::from_utf8(archive_parts(&output).unwrap()["xl/worksheets/sheet1.xml"].clone())
+                .unwrap();
+        assert_eq!(xml.matches(r#"<row r="3""#).count(), 1);
+        assert!(xml.contains(r#"<row r="3" ht="30" customHeight="1"><c r="B3""#));
+        let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+        assert!(
+            reopened.source.nodes.iter().any(|node| node.text.as_deref() == Some("into empty row"))
+        );
+    }
+
+    /// A cell the batch creates inherits its column style, and a requested width keeps that
+    /// style on the column, so batch and one-cell writing agree.
+    #[test]
+    fn batch_created_cells_inherit_column_style_and_widths_keep_it() {
+        let bytes = fixture();
+        let sheet = sheet_locator(&bytes);
+        let with_column_style = {
+            let xml = String::from_utf8(
+                archive_parts(&bytes).unwrap()["xl/worksheets/sheet1.xml"].clone(),
+            )
+            .unwrap()
+            .replace(
+                "<sheetData>",
+                r#"<cols><col min="4" max="4" width="20" style="8"/></cols><sheetData>"#,
+            );
+            rewrite_archive_parts(&bytes, &[("xl/worksheets/sheet1.xml", xml.as_bytes())], None)
+                .unwrap()
+        };
+        let edit = XlsxBatchCellEdit {
+            sheet: sheet.clone(),
+            address: "D2".into(),
+            edit: XlsxCellEdit::SetValue(XlsxValue::String("styled column".into())),
+            fill_color: None,
+            wrap_text: false,
+        };
+        let widths = vec![XlsxBatchColumnWidth { sheet: sheet.clone(), column: 4, width: 42.0 }];
+        let (batched, _) =
+            xlsx_batch_edit(&with_column_style, std::slice::from_ref(&edit), &widths).unwrap();
+        let batched_xml =
+            String::from_utf8(archive_parts(&batched).unwrap()["xl/worksheets/sheet1.xml"].clone())
+                .unwrap();
+        assert!(batched_xml.contains(r#"<c r="D2" s="8" t="inlineStr">"#));
+        // Setting the width keeps the column style the new cell inherited from.
+        assert!(batched_xml.contains(r#"style="8""#));
+        assert!(batched_xml.contains(r#"width="42""#));
+
+        let (single, _) =
+            xlsx_edit_cell_at(&with_column_style, &sheet, "D2", edit.edit.clone()).unwrap();
+        let single_xml =
+            String::from_utf8(archive_parts(&single).unwrap()["xl/worksheets/sheet1.xml"].clone())
+                .unwrap();
+        assert!(single_xml.contains(r#"<c r="D2" s="8" t="inlineStr">"#));
+    }
+
+    /// Widths land whether the worksheet already declares the column, declares a different
+    /// one, or has no cols block at all.
+    #[test]
+    fn batch_widths_reach_declared_and_undeclared_columns() {
+        let bytes = fixture();
+        let sheet = sheet_locator(&bytes);
+        let widths = [1u32, 2, 7]
+            .into_iter()
+            .map(|column| XlsxBatchColumnWidth {
+                sheet: sheet.clone(),
+                column,
+                width: 10.0 + f64::from(column),
+            })
+            .collect::<Vec<_>>();
+        let (output, ledger) = xlsx_batch_edit(&bytes, &[], &widths).unwrap();
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 1);
+        let xml =
+            String::from_utf8(archive_parts(&output).unwrap()["xl/worksheets/sheet1.xml"].clone())
+                .unwrap();
+        assert_eq!(xml.matches("<cols>").count(), 1);
+        for (column, width) in [(1, "11"), (2, "12"), (7, "17")] {
+            assert!(
+                xml.contains(&format!(
+                    r#"<col min="{column}" max="{column}" width="{width}" customWidth="1"/>"#
+                )),
+                "column {column} width missing from {xml}"
+            );
+        }
     }
 
     #[test]

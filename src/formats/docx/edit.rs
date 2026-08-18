@@ -12,7 +12,7 @@ pub(crate) fn parse_canonical_runs(
     marked: &str,
     run_count: usize,
 ) -> Result<Vec<(usize, String)>, ConvertError> {
-    if run_count <= 1 {
+    if run_count <= 1 || (!marked.contains("[g") && !marked.contains("[/g")) {
         return Ok(vec![(0, marked.to_string())]);
     }
     let mut seen = vec![false; run_count];
@@ -2243,6 +2243,32 @@ mod tests {
             [(2, "third".into()), (0, "".into()), (1, "second".into()),]
         );
         assert_eq!(parse_canonical_runs(" plain ", 1).unwrap(), [(0, " plain ".into())]);
+        assert_eq!(
+            parse_canonical_runs("replace every run", 3).unwrap(),
+            [(0, "replace every run".into())]
+        );
+    }
+
+    #[test]
+    fn plain_paragraph_replacement_removes_remaining_formatted_runs() {
+        let bytes = document(
+            "<w:p><w:r><w:t>plain </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>bold</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t> italic</w:t></w:r></w:p>",
+        );
+        let parsed = to_document_with_source(&bytes, Format::Docx).unwrap();
+        let paragraph = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Paragraph)
+            .unwrap();
+        let edited = replace_paragraph_marked(&bytes, &paragraph.locator, "replacement").unwrap();
+        let reopened = to_document_with_source(&edited, Format::Docx).unwrap();
+        let texts: Vec<_> =
+            reopened.source.nodes.iter().filter_map(|node| node.text.as_deref()).collect();
+        assert_eq!(texts, ["replacement"]);
+        let xml = String::from_utf8(part(&edited, "word/document.xml")).unwrap();
+        assert!(!xml.contains("<w:b/>"));
+        assert!(!xml.contains("<w:i/>"));
     }
 
     #[test]

@@ -9,14 +9,20 @@ use anydoc::model::{
 };
 use anydoc::presentation::pptx_chart_text;
 use anydoc::presentation_analysis::pptx_production_metrics;
-use anydoc::spreadsheet::{XlsxCellEdit, XlsxRichTextRun, XlsxValue, xlsx_edit_cell_at};
+use anydoc::spreadsheet::{
+    XlsxBatchCellEdit, XlsxBatchColumnWidth, XlsxCellEdit, XlsxRichTextRun, XlsxValue,
+    xlsx_batch_edit, xlsx_edit_cell_at,
+};
 use anydoc::{Format, docx_replace_run_text, to_document_with_source};
 use std::path::{Path, PathBuf};
 use std::{fs::File, io::Read};
 use zip::ZipArchive;
 
 fn glinda_file(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../glinda").join(path)
+    // Glinda became a workspace, so desktop-owned evidence moved under apps/desktop.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../glinda");
+    let moved = root.join("apps/desktop").join(path);
+    if moved.exists() { moved } else { root.join(path) }
 }
 
 fn read_glinda_file(path: &str) -> Vec<u8> {
@@ -64,6 +70,95 @@ fn blocks_text(blocks: &[Block]) -> String {
         }
     }
     text
+}
+
+/// The real MQM batch write: 5 worksheets of the production template, 217 rows each, nine
+/// styled columns, plus every column width, applied in one call. The Evaluation worksheet
+/// alone is over a megabyte of XML, so this fails loudly if the batch writer ever goes back
+/// to re-serialising a sheet per cell.
+#[test]
+fn rt_1092478_mqm_real_template_batch_write_stays_in_milliseconds() {
+    const ROWS: u32 = 217;
+    const COLUMNS: u32 = 9;
+    let bytes = read_glinda_file("extraResources/examples/caiMqmLqcEvaluation_template.xlsx");
+    let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+    let sheets: Vec<_> = parsed
+        .source
+        .nodes
+        .iter()
+        .filter(|node| node.locator.kind == SourceNodeKind::Sheet)
+        .take(5)
+        .map(|node| node.locator.clone())
+        .collect();
+    assert_eq!(sheets.len(), 5);
+
+    let mut cell_edits = Vec::new();
+    let mut column_widths = Vec::new();
+    for sheet in &sheets {
+        for column in 1..=COLUMNS {
+            column_widths.push(XlsxBatchColumnWidth {
+                sheet: sheet.clone(),
+                column,
+                width: 12.0 + f64::from(column),
+            });
+        }
+        for row in 2..=(ROWS + 1) {
+            for column in 1..=COLUMNS {
+                cell_edits.push(XlsxBatchCellEdit {
+                    sheet: sheet.clone(),
+                    address: format!("{}{row}", column_letter(column)),
+                    edit: XlsxCellEdit::SetValue(XlsxValue::String(format!(
+                        "MQM finding {row}/{column} with enough prose to look like real segment text"
+                    ))),
+                    fill_color: if column == 1 { Some("FFEEEEEE".into()) } else { None },
+                    wrap_text: column > 1,
+                });
+            }
+        }
+    }
+    assert_eq!(cell_edits.len(), 5 * ROWS as usize * COLUMNS as usize);
+
+    let started = std::time::Instant::now();
+    let (output, ledger) = xlsx_batch_edit(&bytes, &cell_edits, &column_widths).unwrap();
+    let elapsed = started.elapsed();
+    println!(
+        "real MQM template batch: {} cells and {} widths across {} sheets in {:?}",
+        cell_edits.len(),
+        column_widths.len(),
+        sheets.len(),
+        elapsed
+    );
+
+    // Five worksheets plus styles change; every other part keeps its stored bytes.
+    assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 6);
+    assert!(
+        ledger
+            .entries
+            .iter()
+            .any(|entry| { entry.part == "xl/media/image1.png" && entry.byte_identical })
+    );
+
+    let reopened = to_document_with_source(&output, Format::Excel).unwrap();
+    let written = reopened
+        .source
+        .nodes
+        .iter()
+        .filter(|node| node.text.as_deref().is_some_and(|text| text.starts_with("MQM finding ")))
+        .count();
+    assert_eq!(written, cell_edits.len());
+    assert!(
+        elapsed < std::time::Duration::from_millis(300),
+        "real MQM batch write took {elapsed:?}, which is not milliseconds"
+    );
+}
+
+fn column_letter(mut column: u32) -> String {
+    let mut name = String::new();
+    while column > 0 {
+        name.insert(0, (b'A' + ((column - 1) % 26) as u8) as char);
+        column = (column - 1) / 26;
+    }
+    name
 }
 
 #[test]

@@ -255,6 +255,9 @@ pub struct SourceMetadata {
     pub list_level: Option<u32>,
     pub placeholder_type: Option<String>,
     pub placeholder_index: Option<String>,
+    pub chart_type: Option<String>,
+    pub category_count: Option<u32>,
+    pub series_count: Option<u32>,
 }
 
 #[napi(object)]
@@ -387,6 +390,14 @@ pub struct BatchEdit {
     pub para_ids: Option<Vec<String>>,
     pub address: Option<String>,
     pub reference: Option<String>,
+    pub categories: Option<Vec<String>>,
+    pub series: Option<Vec<PptxChartSeriesFill>>,
+}
+
+#[napi(object)]
+pub struct PptxChartSeriesFill {
+    pub name: String,
+    pub values: Vec<f64>,
 }
 
 #[napi(object)]
@@ -444,6 +455,24 @@ pub struct XlsxImagePlacement {
     pub column_index: u32,
     pub bytes: Uint8Array,
     pub extension: String,
+}
+
+#[napi(object)]
+pub struct XlsxBatchCellEdit {
+    pub sheet: SourceLocator,
+    pub address: String,
+    pub text: Option<String>,
+    pub formula: Option<String>,
+    pub clear: Option<bool>,
+    pub fill_color: Option<String>,
+    pub wrap_text: Option<bool>,
+}
+
+#[napi(object)]
+pub struct XlsxBatchColumnWidth {
+    pub sheet: SourceLocator,
+    pub column: u32,
+    pub width: f64,
 }
 
 #[napi(object)]
@@ -610,6 +639,7 @@ fn kind_name(kind: model::SourceNodeKind) -> &'static str {
         model::SourceNodeKind::TextBody => "textBody",
         model::SourceNodeKind::Paragraph => "paragraph",
         model::SourceNodeKind::Run => "run",
+        model::SourceNodeKind::Chart => "chart",
         _ => "unknown",
     }
 }
@@ -635,6 +665,7 @@ fn parse_kind(kind: &str) -> Result<model::SourceNodeKind> {
         "textBody" => model::SourceNodeKind::TextBody,
         "paragraph" => model::SourceNodeKind::Paragraph,
         "run" => model::SourceNodeKind::Run,
+        "chart" => model::SourceNodeKind::Chart,
         _ => return Err(Error::from_reason(format!("unknown source locator kind: {kind}"))),
     })
 }
@@ -979,6 +1010,12 @@ fn metadata(value: model::SourceMetadata) -> SourceMetadata {
             out.relationship_id = Some(relationship_id);
             out.embedded = Some(embedded);
             out.media_part = media_part;
+        }
+        M::PptxChart { chart_type, category_count, series_count } => {
+            out.kind = "pptxChart".into();
+            out.chart_type = Some(chart_type);
+            out.category_count = Some(category_count);
+            out.series_count = Some(series_count);
         }
         M::Workbook { format, capabilities } => {
             out.kind = "workbook".into();
@@ -1490,12 +1527,34 @@ pub fn pptx_replace_chart_text(
         .map_err(native_error)
 }
 
+/// Fill categories and series of an existing editable chart.
+#[napi]
+pub fn pptx_fill_chart(
+    bytes: Uint8Array,
+    locator: SourceLocator,
+    categories: Vec<String>,
+    series: Vec<PptxChartSeriesFill>,
+) -> Result<WriteResult> {
+    anydoc::presentation::pptx_fill_chart(
+        &bytes,
+        &locator.try_into()?,
+        &categories,
+        &series
+            .into_iter()
+            .map(|one| anydoc::presentation::PptxChartSeriesFill {
+                name: one.name,
+                values: one.values,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .map(written)
+    .map_err(native_error)
+}
+
 /// Create an empty one-slide presentation.
 #[napi]
 pub fn pptx_create_blank() -> Result<Uint8Array> {
-    anydoc::office_create::pptx_create_blank()
-        .map(Into::into)
-        .map_err(native_error)
+    anydoc::office_create::pptx_create_blank().map(Into::into).map_err(native_error)
 }
 
 /// Create one full-slide PNG picture per input image.
@@ -1769,6 +1828,48 @@ pub fn xlsx_set_column_width(
 }
 
 #[napi]
+pub fn xlsx_batch_edit(
+    bytes: Uint8Array,
+    cell_edits: Vec<XlsxBatchCellEdit>,
+    column_widths: Vec<XlsxBatchColumnWidth>,
+) -> Result<WriteResult> {
+    let cell_edits = cell_edits
+        .into_iter()
+        .map(|item| {
+            let edit = if item.clear.unwrap_or(false) {
+                anydoc::spreadsheet::XlsxCellEdit::Clear
+            } else if let Some(formula) = item.formula {
+                anydoc::spreadsheet::XlsxCellEdit::SetFormula(formula)
+            } else {
+                anydoc::spreadsheet::XlsxCellEdit::SetValue(anydoc::spreadsheet::XlsxValue::String(
+                    item.text.unwrap_or_default(),
+                ))
+            };
+            Ok(anydoc::spreadsheet::XlsxBatchCellEdit {
+                sheet: item.sheet.try_into()?,
+                address: item.address,
+                edit,
+                fill_color: item.fill_color,
+                wrap_text: item.wrap_text.unwrap_or(false),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let column_widths = column_widths
+        .into_iter()
+        .map(|item| {
+            Ok(anydoc::spreadsheet::XlsxBatchColumnWidth {
+                sheet: item.sheet.try_into()?,
+                column: item.column,
+                width: item.width,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anydoc::spreadsheet::xlsx_batch_edit(&bytes, &cell_edits, &column_widths)
+        .map(written)
+        .map_err(native_error)
+}
+
+#[napi]
 pub fn xlsx_add_sheet(
     bytes: Uint8Array,
     workbook: SourceLocator,
@@ -2022,6 +2123,34 @@ pub fn apply_edits(bytes: Uint8Array, edits: Vec<BatchEdit>) -> Result<WriteResu
                     &locator()?,
                     &required(edit.new_slide_id, "newSlideId", &operation)?,
                     required(edit.new_slide_number, "newSlideNumber", &operation)?,
+                )
+                .map_err(native_error)?;
+                preservation = ledger(value.1);
+                value.0
+            }
+            "pptxFillChart" => {
+                let series = required(edit.series, "series", &operation)?
+                    .into_iter()
+                    .map(|one| anydoc::presentation::PptxChartSeriesFill {
+                        name: one.name,
+                        values: one.values,
+                    })
+                    .collect::<Vec<_>>();
+                let value = anydoc::presentation::pptx_fill_chart(
+                    &current,
+                    &locator()?,
+                    &required(edit.categories, "categories", &operation)?,
+                    &series,
+                )
+                .map_err(native_error)?;
+                preservation = ledger(value.1);
+                value.0
+            }
+            "pptxReplaceChartText" => {
+                let value = anydoc::presentation::pptx_replace_chart_text(
+                    &current,
+                    &locator()?,
+                    &required(edit.text, "text", &operation)?,
                 )
                 .map_err(native_error)?;
                 preservation = ledger(value.1);
