@@ -375,6 +375,117 @@ pub fn pptx_production_metrics(
     })
 }
 
+/// Theme colours, theme fonts, and per-slide background and font facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PptxDesignFacts {
+    /// Named colours from `a:clrScheme`.
+    pub theme_colors: Vec<PptxThemeColor>,
+    /// Latin typefaces from the theme font scheme and slide runs.
+    pub fonts: Vec<String>,
+    /// One entry per slide in presentation order.
+    pub slides: Vec<PptxSlideDesign>,
+}
+
+/// One colour in a theme colour scheme.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PptxThemeColor {
+    /// Scheme slot such as `dk1` or `accent1`.
+    pub name: String,
+    /// `srgbClr` value, `sysClr` lastClr, or scheme name.
+    pub value: String,
+}
+
+/// Background and fonts for one slide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PptxSlideDesign {
+    /// 1-based slide number.
+    pub slide_number: u32,
+    /// Native slide locator.
+    pub locator: SourceLocator,
+    /// Solid or scheme background colour, if present.
+    pub background: Option<String>,
+    /// Non-theme latin typefaces used on the slide.
+    pub fonts: Vec<String>,
+}
+
+/// Inspect theme colours, slide backgrounds and fonts without returning XML.
+pub fn pptx_inspect_design(bytes: &[u8]) -> Result<PptxDesignFacts, ConvertError> {
+    let parts = archive_parts(bytes)?;
+    let theme_xml = parts.iter().find(|(name, _)| name.starts_with("ppt/theme/") && name.ends_with(".xml"));
+    let mut theme_colors = Vec::new();
+    let mut fonts = Vec::new();
+    if let Some((_, xml)) = theme_xml {
+        let theme = parse_xml(xml)?;
+        if let Some(scheme) = theme.first_descendant(ns::A, "clrScheme") {
+            for child in scheme.child_elems() {
+                if let Some(value) = color_token(child) {
+                    theme_colors.push(PptxThemeColor { name: child.local.clone(), value });
+                }
+            }
+        }
+        for latin in theme.descendants(ns::A, "latin") {
+            if let Some(face) = latin.attr_any("typeface")
+                && !face.is_empty()
+                && !face.starts_with('+')
+            {
+                fonts.push(face.to_string());
+            }
+        }
+    }
+    let mut slides = Vec::new();
+    for (index, locator) in slide_locators(bytes)?.into_iter().enumerate() {
+        let xml = parts
+            .get(&locator.part)
+            .ok_or_else(|| ConvertError::MissingPart { part: locator.part.clone() })?;
+        let root = parse_xml(xml)?;
+        let background = root
+            .first_descendant(ns::P, "bg")
+            .and_then(color_token)
+            .or_else(|| {
+                root.first_descendant(ns::P, "bgPr")
+                    .and_then(color_token)
+            });
+        let mut slide_fonts = Vec::new();
+        for latin in root.descendants_any("latin") {
+            if let Some(face) = latin.attr_any("typeface")
+                && !face.starts_with('+')
+                && !face.is_empty()
+            {
+                slide_fonts.push(face.to_string());
+                fonts.push(face.to_string());
+            }
+        }
+        slide_fonts.sort_by_key(|font| font.to_lowercase());
+        slide_fonts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        slides.push(PptxSlideDesign {
+            slide_number: index as u32 + 1,
+            locator,
+            background,
+            fonts: slide_fonts,
+        });
+    }
+    fonts.sort_by_key(|font| font.to_lowercase());
+    fonts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    Ok(PptxDesignFacts { theme_colors, fonts, slides })
+}
+
+fn color_token(element: &Element) -> Option<String> {
+    element
+        .first_descendant(ns::A, "srgbClr")
+        .and_then(|color| color.attr_any("val"))
+        .or_else(|| {
+            element
+                .first_descendant(ns::A, "sysClr")
+                .and_then(|color| color.attr_any("lastClr").or_else(|| color.attr_any("val")))
+        })
+        .or_else(|| {
+            element
+                .first_descendant(ns::A, "schemeClr")
+                .and_then(|color| color.attr_any("val"))
+        })
+        .map(str::to_string)
+}
+
 fn change(
     changes: &mut Vec<PptxSlideChange>,
     kind: &str,
@@ -505,4 +616,50 @@ pub fn pptx_compare(
         change_count: slides.iter().map(|s| s.changes.len() as u32).sum(),
         slides,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn zip_parts(parts: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in parts {
+            writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn design_deck() -> Vec<u8> {
+        zip_parts(&[
+            ("[Content_Types].xml", br#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#),
+            ("ppt/presentation.xml", br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#),
+            ("ppt/_rels/presentation.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#),
+            ("ppt/slides/slide1.xml", br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="112233"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:sp><p:txBody><a:p><a:r><a:rPr><a:latin typeface="Arial"/></a:rPr><a:t>Hi</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#),
+            ("ppt/theme/theme1.xml", br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Office"><a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1></a:clrScheme><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri"/></a:majorFont><a:minorFont><a:latin typeface="Calibri Light"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#),
+            ("custom/keep.bin", b"keep-exact"),
+        ])
+    }
+
+    #[test]
+    fn inspect_design_reads_theme_colors_background_and_fonts() {
+        let bytes = design_deck();
+        let facts = pptx_inspect_design(&bytes).unwrap();
+        assert!(facts.theme_colors.iter().any(|color| color.name == "dk1" && color.value == "000000"));
+        assert!(facts.theme_colors.iter().any(|color| color.name == "lt1" && color.value == "FFFFFF"));
+        assert!(facts.fonts.iter().any(|font| font == "Calibri"));
+        assert!(facts.fonts.iter().any(|font| font == "Arial"));
+        assert_eq!(facts.slides.len(), 1);
+        assert_eq!(facts.slides[0].background.as_deref(), Some("112233"));
+        assert!(facts.slides[0].fonts.iter().any(|font| font == "Arial"));
+        to_document_with_source(&bytes, Format::Pptx).unwrap();
+        assert_eq!(archive_parts(&bytes).unwrap()["custom/keep.bin"], b"keep-exact");
+    }
+
+    #[test]
+    fn inspect_design_rejects_malformed_bytes() {
+        assert!(pptx_inspect_design(b"not-a-pptx").is_err());
+    }
 }

@@ -117,6 +117,8 @@ fn parse_with_source_kind(
                 order: sheet_index as u32,
                 name: name.clone(),
                 visibility,
+                protected: false,
+                data_validation_count: 0,
             }),
         });
         if source_format == "xlsx" {
@@ -508,6 +510,21 @@ fn append_xlsx_sheet_evidence(
     const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let mut package = Package::open(bytes)?;
     let sheet = package.required_xml_part(part)?;
+    let protected = sheet.first_descendant(MAIN, "sheetProtection").is_some();
+    let data_validation_count = sheet.descendants(MAIN, "dataValidation").count() as u32;
+    if let Some(node) = source.nodes.iter_mut().rev().find(|node| {
+        node.locator.kind == SourceNodeKind::Sheet && node.locator.part == part
+    }) {
+        if let Some(SourceMetadata::Sheet {
+            protected: sheet_protected,
+            data_validation_count: validation_count,
+            ..
+        }) = &mut node.metadata
+        {
+            *sheet_protected = protected;
+            *validation_count = data_validation_count;
+        }
+    }
     for row in sheet.descendants(MAIN, "row") {
         let number: u32 = row.attr(MAIN, "r").and_then(|value| value.parse().ok()).unwrap_or(0);
         source.nodes.push(SourceNode {

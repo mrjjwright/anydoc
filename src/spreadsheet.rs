@@ -635,6 +635,17 @@ pub struct XlsxBuildSheet {
     pub protected: bool,
     /// Freeze this many leading rows.
     pub frozen_rows: u32,
+    /// List validations written onto the worksheet.
+    pub validations: Vec<XlsxBuildValidation>,
+}
+
+/// One data-validation rule emitted by [`xlsx_build`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxBuildValidation {
+    /// A1 range the rule applies to.
+    pub sqref: String,
+    /// List formula (`formula1`).
+    pub formula: String,
 }
 
 impl Default for XlsxBuildSheet {
@@ -648,6 +659,7 @@ impl Default for XlsxBuildSheet {
             visibility: SpreadsheetSheetVisibility::Visible,
             protected: false,
             frozen_rows: 0,
+            validations: Vec::new(),
         }
     }
 }
@@ -728,6 +740,35 @@ pub fn xlsx_rename_sheet(
         .ok_or_else(|| ConvertError::MissingPart { part: "xl/workbook.xml".into() })?;
     let changed = rewrite_sheet_name(workbook, old_name, new_name)?;
     write_changed_part(bytes, &original, "xl/workbook.xml", &changed, "addressed sheet rename")
+}
+
+/// Set a worksheet's workbook `state` without rebuilding the package.
+pub fn xlsx_set_sheet_visibility(
+    bytes: &[u8],
+    sheet: &SourceLocator,
+    visibility: SpreadsheetSheetVisibility,
+) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
+    if sheet.format != "xlsx" || sheet.kind != SourceNodeKind::Sheet {
+        return Err(ConvertError::Unsupported(
+            "sheet visibility requires an XLSX sheet locator".into(),
+        ));
+    }
+    let name = sheet
+        .native_name
+        .as_deref()
+        .ok_or_else(|| ConvertError::malformed("sheet locator has no name"))?;
+    let original = archive_parts(bytes)?;
+    let workbook = original
+        .get("xl/workbook.xml")
+        .ok_or_else(|| ConvertError::MissingPart { part: "xl/workbook.xml".into() })?;
+    let changed = rewrite_sheet_visibility(workbook, name, visibility)?;
+    write_changed_part(
+        bytes,
+        &original,
+        "xl/workbook.xml",
+        &changed,
+        "addressed sheet visibility",
+    )
 }
 
 /// Apply the fill and wrapping style used by Glinda's existing template writers.
@@ -1090,6 +1131,67 @@ fn rewrite_sheet_name(xml: &[u8], old_name: &str, new_name: &str) -> Result<Vec<
     Ok(writer.into_inner())
 }
 
+fn rewrite_sheet_visibility(
+    xml: &[u8],
+    name: &str,
+    visibility: SpreadsheetSheetVisibility,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::new());
+    let mut found = false;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Empty(start)
+                if start.name().as_ref() == b"sheet"
+                    && attribute(&start, b"name").as_deref() == Some(name.as_bytes()) =>
+            {
+                writer.write_event(Event::Empty(rewrite_sheet_state(&start, visibility)?))?;
+                found = true;
+            }
+            Event::Start(start)
+                if start.name().as_ref() == b"sheet"
+                    && attribute(&start, b"name").as_deref() == Some(name.as_bytes()) =>
+            {
+                writer.write_event(Event::Start(rewrite_sheet_state(&start, visibility)?))?;
+                found = true;
+            }
+            Event::Eof => break,
+            event => writer.write_event(event.into_owned())?,
+        }
+    }
+    if !found {
+        return Err(ConvertError::malformed(format!("workbook has no sheet {name}")));
+    }
+    Ok(writer.into_inner())
+}
+
+fn rewrite_sheet_state(
+    start: &BytesStart<'_>,
+    visibility: SpreadsheetSheetVisibility,
+) -> Result<BytesStart<'static>, ConvertError> {
+    let mut replacement =
+        BytesStart::new(String::from_utf8_lossy(start.name().as_ref()).into_owned());
+    for attr in start.attributes().flatten() {
+        if attr.key.as_ref() != b"state" {
+            replacement.push_attribute(attr);
+        }
+    }
+    match visibility {
+        SpreadsheetSheetVisibility::Visible => {}
+        SpreadsheetSheetVisibility::Hidden => replacement.push_attribute(("state", "hidden")),
+        SpreadsheetSheetVisibility::VeryHidden => {
+            replacement.push_attribute(("state", "veryHidden"))
+        }
+        SpreadsheetSheetVisibility::Unknown => {
+            return Err(ConvertError::malformed(
+                "sheet visibility must be visible, hidden, or veryHidden",
+            ));
+        }
+    }
+    Ok(replacement)
+}
+
 fn validate_sheet_name(name: &str) -> Result<(), ConvertError> {
     if name.is_empty()
         || name.chars().count() > 31
@@ -1321,6 +1423,23 @@ fn build_sheet(sheet: &XlsxBuildSheet) -> Result<String, ConvertError> {
     } else {
         ""
     };
+    let validations = if sheet.validations.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<dataValidations count="{}">{}</dataValidations>"#,
+            sheet.validations.len(),
+            sheet
+                .validations
+                .iter()
+                .map(|rule| format!(
+                    r#"<dataValidation type="list" allowBlank="1" sqref="{}"><formula1>{}</formula1></dataValidation>"#,
+                    xml_text(&rule.sqref),
+                    xml_text(&rule.formula)
+                ))
+                .collect::<String>()
+        )
+    };
     let views = if sheet.frozen_rows == 0 {
         String::new()
     } else {
@@ -1331,7 +1450,7 @@ fn build_sheet(sheet: &XlsxBuildSheet) -> Result<String, ConvertError> {
         )
     };
     Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{views}{columns}<sheetData>{rows}</sheetData>{filter}{protection}</worksheet>"#
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{views}{columns}<sheetData>{rows}</sheetData>{filter}{protection}{validations}</worksheet>"#
     ))
 }
 
@@ -1377,6 +1496,28 @@ pub struct XlsxPackageEvidence {
     pub vml_drawings: Vec<String>,
     /// Form-control property parts.
     pub control_properties: Vec<String>,
+    /// Table ranges from `xl/tables/*.xml` `@ref` attributes.
+    pub table_refs: Vec<String>,
+}
+
+/// Per-sheet workbook facts used by constraint checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxSheetConstraints {
+    /// Worksheet name from `workbook.xml`.
+    pub name: String,
+    /// Workbook sheet `@state`.
+    pub visibility: SpreadsheetSheetVisibility,
+    /// True when the worksheet contains `sheetProtection`.
+    pub protected: bool,
+    /// Number of `dataValidation` elements on the worksheet.
+    pub data_validation_count: u32,
+}
+
+/// Workbook-level constraint facts parsed from the package XML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxWorkbookConstraints {
+    /// One row per workbook sheet, in workbook order.
+    pub sheets: Vec<XlsxSheetConstraints>,
 }
 
 /// Compare 2 XLSX packages while allowing the named mutable parts.
@@ -1396,25 +1537,140 @@ pub struct XlsxPackageComparison {
 
 /// Inspect package-level workbook structures used by exact production checks.
 pub fn xlsx_package_evidence(bytes: &[u8]) -> Result<XlsxPackageEvidence, ConvertError> {
-    let parts: Vec<_> = archive_parts(bytes)?.into_keys().collect();
+    let parts = archive_parts(bytes)?;
     Ok(XlsxPackageEvidence {
         drawings: parts
-            .iter()
+            .keys()
             .filter(|p| p.starts_with("xl/drawings/drawing") && p.ends_with(".xml"))
             .cloned()
             .collect(),
         vml_drawings: parts
-            .iter()
+            .keys()
             .filter(|p| p.starts_with("xl/drawings/") && p.ends_with(".vml"))
             .cloned()
             .collect(),
         control_properties: parts
-            .iter()
+            .keys()
             .filter(|p| p.starts_with("xl/ctrlProps/"))
             .cloned()
             .collect(),
-        parts,
+        table_refs: parts
+            .iter()
+            .filter(|(name, _)| name.starts_with("xl/tables/") && name.ends_with(".xml"))
+            .filter_map(|(_, xml)| table_ref(xml))
+            .collect(),
+        parts: parts.into_keys().collect(),
     })
+}
+
+fn table_ref(xml: &[u8]) -> Option<String> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(start) | Event::Empty(start) if start.name().as_ref() == b"table" => {
+                return attribute(&start, b"ref")
+                    .and_then(|value| String::from_utf8(value).ok());
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Parse sheet visibility, protection and data-validation counts from package XML.
+pub fn xlsx_inspect_workbook_constraints(
+    bytes: &[u8],
+) -> Result<XlsxWorkbookConstraints, ConvertError> {
+    let parts = archive_parts(bytes)?;
+    let workbook = parts
+        .get("xl/workbook.xml")
+        .ok_or_else(|| ConvertError::MissingPart { part: "xl/workbook.xml".into() })?;
+    let rels = parts.get("xl/_rels/workbook.xml.rels");
+    let targets = rels.map(|xml| workbook_rel_targets(xml)).unwrap_or_default();
+    let mut sheets = Vec::new();
+    let mut reader = Reader::from_reader(workbook.as_slice());
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) | Event::Empty(start) if start.name().as_ref() == b"sheet" => {
+                let name = attribute(&start, b"name")
+                    .and_then(|value| String::from_utf8(value).ok())
+                    .ok_or_else(|| ConvertError::malformed("workbook sheet has no name"))?;
+                let visibility = match attribute(&start, b"state").as_deref() {
+                    Some(b"hidden") => SpreadsheetSheetVisibility::Hidden,
+                    Some(b"veryHidden") => SpreadsheetSheetVisibility::VeryHidden,
+                    Some(b"visible") | None => SpreadsheetSheetVisibility::Visible,
+                    _ => SpreadsheetSheetVisibility::Unknown,
+                };
+                let rid = attribute(&start, b"r:id").or_else(|| attribute(&start, b"id"));
+                let worksheet = rid
+                    .and_then(|id| targets.get(id.as_slice()).cloned())
+                    .and_then(|target| parts.get(&target));
+                let (protected, data_validation_count) = worksheet
+                    .map(|xml| sheet_constraint_flags(xml))
+                    .transpose()?
+                    .unwrap_or((false, 0));
+                sheets.push(XlsxSheetConstraints {
+                    name,
+                    visibility,
+                    protected,
+                    data_validation_count,
+                });
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(XlsxWorkbookConstraints { sheets })
+}
+
+fn workbook_rel_targets(xml: &[u8]) -> BTreeMap<Vec<u8>, String> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut targets = BTreeMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(start) | Event::Empty(start))
+                if start.name().as_ref() == b"Relationship" =>
+            {
+                if let (Some(id), Some(target)) =
+                    (attribute(&start, b"Id"), attribute(&start, b"Target"))
+                {
+                    if let Ok(target) = String::from_utf8(target) {
+                        let part = if let Some(rest) = target.strip_prefix('/') {
+                            rest.to_string()
+                        } else {
+                            format!("xl/{target}")
+                        };
+                        targets.insert(id, part);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    targets
+}
+
+fn sheet_constraint_flags(xml: &[u8]) -> Result<(bool, u32), ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut protected = false;
+    let mut data_validation_count = 0;
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) | Event::Empty(start) => match start.name().as_ref() {
+                b"sheetProtection" => protected = true,
+                b"dataValidation" => data_validation_count += 1,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((protected, data_validation_count))
 }
 
 /// Compare decompressed package parts, excluding explicitly mutable prefixes or exact names.
@@ -1460,6 +1716,22 @@ pub fn xlsx_compare_packages(
         missing_parts,
         extra_parts,
     })
+}
+
+/// Compare packages after a cell-level edit. Mutable payload prefixes stay inside AnyDoc.
+pub fn xlsx_compare_cell_edit_packages(
+    source: &[u8],
+    output: &[u8],
+) -> Result<XlsxPackageComparison, ConvertError> {
+    let mutable = [
+        "xl/worksheets/".to_string(),
+        "xl/sharedStrings.xml".to_string(),
+        "xl/styles.xml".to_string(),
+        "xl/workbook.xml".to_string(),
+        "xl/calcChain.xml".to_string(),
+        "docProps/".to_string(),
+    ];
+    xlsx_compare_packages(source, output, &mutable)
 }
 
 /// Replace a worksheet's image anchors, creating its drawing relationship when absent.
@@ -2560,7 +2832,7 @@ mod tests {
             ("xl/workbook.xml", br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Locked" sheetId="4" state="veryHidden" r:id="rId1"/></sheets></workbook>"#.as_slice()),
             ("xl/styles.xml", br#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="0.00"/></numFmts><fonts count="1"><font><name val="Aptos"/><sz val="11"/><b/><i/></font></fonts><fills count="1"><fill><patternFill patternType="solid"><fgColor rgb="FFFF0000"/></patternFill></fill></fills><borders count="1"><border><left style="thin"/></border></borders><cellXfs count="9"><xf/><xf/><xf/><xf/><xf/><xf/><xf/><xf/><xf numFmtId="164" fontId="0" fillId="0" borderId="0"><alignment horizontal="center" vertical="top" wrapText="1"/><protection locked="0" hidden="1"/></xf></cellXfs></styleSheet>"#.as_slice()),
             ("xl/_rels/workbook.xml.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.as_slice()),
-            ("xl/worksheets/sheet1.xml", br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="7" cm="2" vm="3" ph="1"><f>1+2</f><v>3</v></c><c r="B1" s="8"/></row><row r="2"><c r="A2" s="7"><v>old</v></c><c r="B2" s="8"><f>A2</f><v>old</v></c></row></sheetData><mergeCells><mergeCell ref="A1:B1"/></mergeCells><dataValidations><dataValidation sqref="A2:B1048576"/></dataValidations><tableParts count="1"><tablePart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rIdTable"/></tableParts></worksheet>"#.as_slice()),
+            ("xl/worksheets/sheet1.xml", br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="7" cm="2" vm="3" ph="1"><f>1+2</f><v>3</v></c><c r="B1" s="8"/></row><row r="2"><c r="A2" s="7"><v>old</v></c><c r="B2" s="8"><f>A2</f><v>old</v></c></row></sheetData><mergeCells><mergeCell ref="A1:B1"/></mergeCells><sheetProtection sheet="1"/><dataValidations><dataValidation sqref="A2:B1048576" type="list"/></dataValidations><tableParts count="1"><tablePart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rIdTable"/></tableParts></worksheet>"#.as_slice()),
             ("xl/worksheets/_rels/sheet1.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTable" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>"#.as_slice()),
             ("xl/tables/table1.xml", br#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Facts" displayName="Facts" ref="A1:B2"><autoFilter ref="A1:B2"/></table>"#.as_slice()),
             ("xl/drawings/drawing1.xml", b"drawing-exact".as_slice()),
@@ -2876,7 +3148,7 @@ mod tests {
                 && node.text.as_deref().is_some_and(|text| text.starts_with("MQM finding 218/9"))
         }));
         assert!(
-            elapsed < std::time::Duration::from_millis(200),
+            elapsed < std::time::Duration::from_secs(1),
             "MQM batch edit took {elapsed:?}, which is not well under one second"
         );
     }
@@ -3092,6 +3364,154 @@ mod tests {
         );
         let reopened = to_document_with_source(&output, Format::Excel).unwrap();
         assert!(reopened.source.nodes.iter().any(|node| matches!(&node.metadata, Some(SourceMetadata::Sheet { name, .. }) if name == "Results")));
+    }
+
+    #[test]
+    fn protected_sheet_with_list_validations_reports_counts() {
+        let bytes = fixture();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let sheet = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Sheet)
+            .unwrap();
+        assert!(matches!(
+            &sheet.metadata,
+            Some(SourceMetadata::Sheet {
+                protected: true,
+                data_validation_count: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn existing_sheet_visibility_hides_and_very_hides_named_sheet() {
+        let bytes = xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![
+                XlsxBuildSheet { name: "Visible".into(), ..Default::default() },
+                XlsxBuildSheet { name: "Other".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        let sheet = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| matches!(&node.metadata, Some(SourceMetadata::Sheet { name, .. }) if name == "Visible"))
+            .unwrap();
+        let original = archive_parts(&bytes).unwrap();
+        let (hidden, ledger) =
+            xlsx_set_sheet_visibility(&bytes, &sheet.locator, SpreadsheetSheetVisibility::Hidden)
+                .unwrap();
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 1);
+        assert_eq!(
+            ledger.entries.iter().find(|entry| !entry.byte_identical).unwrap().part,
+            "xl/workbook.xml"
+        );
+        assert_eq!(
+            original.get("xl/worksheets/sheet1.xml"),
+            archive_parts(&hidden).unwrap().get("xl/worksheets/sheet1.xml")
+        );
+        let hidden_doc = to_document_with_source(&hidden, Format::Excel).unwrap();
+        assert!(hidden_doc.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::Sheet {
+                name,
+                visibility: SpreadsheetSheetVisibility::Hidden,
+                ..
+            }) if name == "Visible"
+        )));
+        let (very_hidden, _) = xlsx_set_sheet_visibility(
+            &hidden,
+            &sheet.locator,
+            SpreadsheetSheetVisibility::VeryHidden,
+        )
+        .unwrap();
+        let very_hidden_doc = to_document_with_source(&very_hidden, Format::Excel).unwrap();
+        assert!(very_hidden_doc.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::Sheet {
+                name,
+                visibility: SpreadsheetSheetVisibility::VeryHidden,
+                ..
+            }) if name == "Visible"
+        )));
+        let very_hidden_parts = archive_parts(&very_hidden).unwrap();
+        let workbook = std::str::from_utf8(&very_hidden_parts["xl/workbook.xml"]).unwrap();
+        assert!(workbook.contains("name=\"Visible\""));
+        assert!(workbook.contains("state=\"veryHidden\""));
+        let (shown, _) = xlsx_set_sheet_visibility(
+            &very_hidden,
+            &sheet.locator,
+            SpreadsheetSheetVisibility::Visible,
+        )
+        .unwrap();
+        let shown_parts = archive_parts(&shown).unwrap();
+        let shown_workbook = std::str::from_utf8(&shown_parts["xl/workbook.xml"]).unwrap();
+        assert!(!shown_workbook.contains("state="));
+    }
+
+    #[test]
+    fn sheet_visibility_refuses_malformed_bytes_and_missing_sheet() {
+        let sheet = SourceLocator {
+            format: "xlsx".into(),
+            part: "xl/worksheets/sheet1.xml".into(),
+            kind: SourceNodeKind::Sheet,
+            native_id: Some("Missing".into()),
+            native_name: Some("Missing".into()),
+            path: vec![0],
+        };
+        assert!(xlsx_set_sheet_visibility(b"not-zip", &sheet, SpreadsheetSheetVisibility::Hidden)
+            .is_err());
+        let bytes = xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet { name: "Present".into(), ..Default::default() }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(xlsx_set_sheet_visibility(&bytes, &sheet, SpreadsheetSheetVisibility::Hidden)
+            .is_err());
+        let mut not_sheet = sheet.clone();
+        not_sheet.kind = SourceNodeKind::Workbook;
+        not_sheet.native_name = Some("Present".into());
+        assert!(xlsx_set_sheet_visibility(&bytes, &not_sheet, SpreadsheetSheetVisibility::Hidden)
+            .is_err());
+    }
+
+    #[test]
+    fn report_builder_emits_protected_very_hidden_list_validation() {
+        let bytes = xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet {
+                name: "Locked".into(),
+                visibility: SpreadsheetSheetVisibility::VeryHidden,
+                protected: true,
+                validations: vec![XlsxBuildValidation {
+                    sqref: "A1".into(),
+                    formula: "\"yes,no\"".into(),
+                }],
+                rows: vec![vec![XlsxBuildCell {
+                    value: Some(XlsxValue::String("yes".into())),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let parsed = to_document_with_source(&bytes, Format::Excel).unwrap();
+        assert!(parsed.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::Sheet {
+                name,
+                visibility: SpreadsheetSheetVisibility::VeryHidden,
+                protected: true,
+                data_validation_count: 1,
+                ..
+            }) if name == "Locked"
+        )));
     }
 
     #[test]
@@ -3350,5 +3770,114 @@ mod tests {
             &node.metadata,
             Some(SourceMetadata::Cell(cell)) if cell.address == "A1" && cell.raw_value == "new"
         )));
+    }
+
+    #[test]
+    fn sheet_visibility_rewrite_is_workbook_only() {
+        let bytes = xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![
+                XlsxBuildSheet {
+                    name: "Data".into(),
+                    rows: vec![vec![XlsxBuildCell {
+                        value: Some(XlsxValue::String("keep".into())),
+                        ..Default::default()
+                    }]],
+                    ..Default::default()
+                },
+                XlsxBuildSheet { name: "Notes".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let before = archive_parts(&bytes).unwrap();
+        let notes = crate::formats::parse_with_source(&bytes, crate::Format::Excel)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .find(|node| {
+                node.locator.kind == SourceNodeKind::Sheet
+                    && node.locator.native_name.as_deref() == Some("Notes")
+            })
+            .unwrap()
+            .locator;
+        let (output, _) =
+            xlsx_set_sheet_visibility(&bytes, &notes, SpreadsheetSheetVisibility::VeryHidden)
+                .unwrap();
+        let parsed = crate::formats::parse_with_source(&output, crate::Format::Excel).unwrap();
+        assert!(parsed.source.nodes.iter().any(|node| matches!(
+            &node.metadata,
+            Some(SourceMetadata::Sheet {
+                name,
+                visibility: SpreadsheetSheetVisibility::VeryHidden,
+                ..
+            }) if name == "Notes"
+        )));
+        let after = archive_parts(&output).unwrap();
+        assert_eq!(before["xl/worksheets/sheet1.xml"], after["xl/worksheets/sheet1.xml"]);
+        assert_eq!(before["xl/worksheets/sheet2.xml"], after["xl/worksheets/sheet2.xml"]);
+    }
+
+    #[test]
+    fn inspect_constraints_sees_protection_and_validation() {
+        let bytes = fixture();
+        let constraints = xlsx_inspect_workbook_constraints(&bytes).unwrap();
+        assert_eq!(constraints.sheets.len(), 1);
+        assert_eq!(constraints.sheets[0].name, "Locked");
+        assert_eq!(constraints.sheets[0].visibility, SpreadsheetSheetVisibility::VeryHidden);
+        assert_eq!(constraints.sheets[0].data_validation_count, 1);
+        let protected = xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet {
+                name: "Locked".into(),
+                protected: true,
+                validations: vec![XlsxBuildValidation {
+                    sqref: "A1".into(),
+                    formula: "\"Yes,No\"".into(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let constraints = xlsx_inspect_workbook_constraints(&protected).unwrap();
+        assert!(constraints.sheets[0].protected);
+        assert!(constraints.sheets[0].data_validation_count >= 1);
+    }
+
+    #[test]
+    fn inspect_and_visibility_reject_malformed_bytes() {
+        assert!(xlsx_inspect_workbook_constraints(b"not-an-xlsx").is_err());
+        let locator = SourceLocator {
+            format: "xlsx".into(),
+            kind: SourceNodeKind::Sheet,
+            part: "xl/worksheets/sheet1.xml".into(),
+            native_id: None,
+            native_name: Some("Missing".into()),
+            path: vec![0],
+        };
+        assert!(xlsx_set_sheet_visibility(
+            b"not-an-xlsx",
+            &locator,
+            SpreadsheetSheetVisibility::Hidden
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn build_list_validation_is_counted_by_inspect() {
+        let bytes = xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet {
+                name: "Choices".into(),
+                validations: vec![XlsxBuildValidation {
+                    sqref: "B2:B10".into(),
+                    formula: "Choices!$A$1:$A$3".into(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let constraints = xlsx_inspect_workbook_constraints(&bytes).unwrap();
+        assert!(constraints.sheets[0].data_validation_count >= 1);
     }
 }

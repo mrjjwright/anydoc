@@ -184,7 +184,18 @@ export declare function docxFillTableRowCells(bytes: Uint8Array, locator: Source
 
 export declare function docxInsertParagraphAfter(bytes: Uint8Array, locator: SourceLocator, paraId: string, text: string): Uint8Array
 
+/** Count DOCX paragraphs, hyperlinks, tracked changes, comments and hidden runs. */
+export declare function docxInspectPackage(bytes: Uint8Array): DocxPackageInspect
+
 export declare function docxNoop(bytes: Uint8Array): Uint8Array
+
+export interface DocxPackageInspect {
+  paragraphs: number
+  hyperlinks: number
+  trackedChanges: number
+  comments: number
+  hiddenRuns: number
+}
 
 export declare function docxReplaceImage(bytes: Uint8Array, locator: SourceLocator, replacement: Uint8Array): Uint8Array
 
@@ -413,6 +424,12 @@ export declare function pptxCreateImageDeck(pngSlides: Array<Uint8Array>, widthE
 
 export declare function pptxDeleteShape(bytes: Uint8Array, locator: SourceLocator): WriteResult
 
+export interface PptxDesignFacts {
+  themeColors: Array<PptxThemeColor>
+  fonts: Array<string>
+  slides: Array<PptxSlideDesign>
+}
+
 export declare function pptxDuplicateSlide(bytes: Uint8Array, locator: SourceLocator, newSlideId: string, newSlideNumber: number): WriteResult
 
 export declare function pptxExpandShapeGeometry(bytes: Uint8Array, locator: SourceLocator, percent: number): WriteResult
@@ -421,6 +438,9 @@ export declare function pptxExpandShapeGeometry(bytes: Uint8Array, locator: Sour
 export declare function pptxFillChart(bytes: Uint8Array, locator: SourceLocator, categories: Array<string>, series: Array<PptxChartSeriesFill>): WriteResult
 
 export declare function pptxImportSlide(bytes: Uint8Array, sourceBytes: Uint8Array, sourceSlide: SourceLocator): WriteResult
+
+/** Inspect theme colours, slide backgrounds and fonts as typed facts. */
+export declare function pptxInspectDesign(bytes: Uint8Array): PptxDesignFacts
 
 export declare function pptxNoop(bytes: Uint8Array): WriteResult
 
@@ -491,6 +511,13 @@ export interface PptxSlideChange {
   revised: string
 }
 
+export interface PptxSlideDesign {
+  slideNumber: number
+  locator: SourceLocator
+  background?: string
+  fonts: Array<string>
+}
+
 export interface PptxSlideDiff {
   slideNumber: number
   status: string
@@ -541,6 +568,11 @@ export interface PptxSlideSnapshot {
 }
 
 export declare function pptxStripRevisionTracking(bytes: Uint8Array): WriteResult
+
+export interface PptxThemeColor {
+  name: string
+  value: string
+}
 
 export interface PptxTransform {
   x: number
@@ -600,6 +632,8 @@ export interface SourceMetadata {
   order?: number
   name?: string
   visibility?: string
+  protected?: boolean
+  dataValidationCount?: number
   address?: string
   rawValue?: string
   displayedValue?: string
@@ -771,6 +805,7 @@ export interface XlsxBuildSheet {
   visibility?: string
   protected?: boolean
   frozenRows?: number
+  validations?: Array<XlsxBuildValidation>
 }
 
 export interface XlsxBuildStyle {
@@ -783,12 +818,19 @@ export interface XlsxBuildStyle {
   numberFormat?: string
 }
 
+export interface XlsxBuildValidation {
+  sqref: string
+  formula: string
+}
+
 export interface XlsxBuildWorkbook {
   sheets: Array<XlsxBuildSheet>
   styles?: Array<XlsxBuildStyle>
 }
 
 export declare function xlsxClear(bytes: Uint8Array, locator: SourceLocator): WriteResult
+
+export declare function xlsxCompareCellEditPackages(source: Uint8Array, output: Uint8Array): XlsxPackageComparison
 
 export declare function xlsxComparePackages(source: Uint8Array, output: Uint8Array, mutableParts: Array<string>): XlsxPackageComparison
 
@@ -800,6 +842,8 @@ export interface XlsxImagePlacement {
   bytes: Uint8Array
   extension: string
 }
+
+export declare function xlsxInspectWorkbookConstraints(bytes: Uint8Array): XlsxWorkbookConstraints
 
 export declare function xlsxNoop(bytes: Uint8Array): WriteResult
 
@@ -818,6 +862,7 @@ export interface XlsxPackageEvidence {
   drawings: Array<string>
   vmlDrawings: Array<string>
   controlProperties: Array<string>
+  tableRefs: Array<string>
 }
 
 export declare function xlsxRenameSheet(bytes: Uint8Array, sheet: SourceLocator, newName: string): WriteResult
@@ -841,8 +886,21 @@ export declare function xlsxSetRichText(bytes: Uint8Array, locator: SourceLocato
 
 export declare function xlsxSetSheetImages(bytes: Uint8Array, sheet: SourceLocator, placements: Array<XlsxImagePlacement>): WriteResult
 
+export declare function xlsxSetSheetVisibility(bytes: Uint8Array, sheet: SourceLocator, visibility: string): WriteResult
+
 export declare function xlsxSetString(bytes: Uint8Array, locator: SourceLocator, value: string): WriteResult
 
 export declare function xlsxSetStringAt(bytes: Uint8Array, sheet: SourceLocator, address: string, value: string): WriteResult
 
+export interface XlsxSheetConstraints {
+  sheetName: string
+  protected: boolean
+  dataValidationCount: number
+  hiddenState: string
+}
+
 export declare function xlsxStyleCellAt(bytes: Uint8Array, sheet: SourceLocator, address: string, fillColor: string | undefined | null, wrapText: boolean): WriteResult
+
+export interface XlsxWorkbookConstraints {
+  sheets: Array<XlsxSheetConstraints>
+}

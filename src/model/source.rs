@@ -196,6 +196,10 @@ pub enum SourceMetadata {
         name: String,
         /// Visibility exactly as the source parser reports it.
         visibility: SpreadsheetSheetVisibility,
+        /// Whether the worksheet has `sheetProtection`.
+        protected: bool,
+        /// How many `dataValidation` records the worksheet declares.
+        data_validation_count: u32,
     },
     /// One native spreadsheet cell.
     Cell(Box<SpreadsheetCellSource>),

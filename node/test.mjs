@@ -39,11 +39,13 @@ import {
   xlsxSetStringAt,
   xlsxAddSheet,
   xlsxRenameSheet,
+  xlsxSetSheetVisibility,
   xlsxSetColumnWidth,
   xlsxStyleCellAt,
   xlsxSetSheetImages,
   xlsxPackageEvidence,
   xlsxComparePackages,
+  xlsxInspectWorkbookConstraints,
 } from './index.js'
 
 test('DOCX creation exposes paragraphs, headings, and styled tables', () => {
@@ -84,6 +86,23 @@ test('worksheet images and exact package evidence are exposed through Node', () 
   ])
   assert.equal(comparison.passed, true)
   assert.ok(comparison.comparedPartCount > 0)
+})
+
+test('xlsx inspect reports sheetName, protection, validations and hiddenState', () => {
+  const bytes = xlsxBuild({
+    sheets: [{
+      name: 'Locked',
+      protected: true,
+      visibility: 'veryHidden',
+      rows: [],
+      validations: [{ sqref: 'A1', formula: '"Yes,No"' }],
+    }],
+  })
+  const constraints = xlsxInspectWorkbookConstraints(bytes)
+  assert.equal(constraints.sheets[0].sheetName, 'Locked')
+  assert.equal(constraints.sheets[0].protected, true)
+  assert.ok(constraints.sheets[0].dataValidationCount >= 1)
+  assert.equal(constraints.sheets[0].hiddenState, 'veryHidden')
 })
 
 const fixture = (name) => fileURLToPath(new URL(`../tests/fixtures/${name}`, import.meta.url))
@@ -403,6 +422,7 @@ test('spreadsheet report builder creates styled sheets through the Node contract
         autoFilter: 'A1:B2',
         protected: true,
         frozenRows: 1,
+        validations: [{ sqref: 'B2', formula: '"yes,no"' }],
       },
       {
         name: 'Evidence',
@@ -412,6 +432,11 @@ test('spreadsheet report builder creates styled sheets through the Node contract
     ],
   })
   const reopened = toDocumentWithSource(output, 'xlsx')
+  const report = reopened.nodes.find(
+    (node) => node.metadata?.kind === 'sheet' && node.metadata.name === 'Report'
+  )
+  assert.equal(report.metadata.protected, true)
+  assert.equal(report.metadata.dataValidationCount, 1)
   assert.ok(reopened.nodes.some(
     (node) => node.metadata?.kind === 'sheet'
       && node.metadata.name === 'Evidence'
@@ -427,6 +452,37 @@ test('spreadsheet report builder creates styled sheets through the Node contract
       && node.metadata.address === 'B2'
       && node.metadata.formula === 'SUM(1,2)'
   ))
+})
+
+test('spreadsheet sheet visibility hides and very-hides a named sheet', () => {
+  const bytes = xlsxBuild({
+    sheets: [
+      { name: 'Visible', rows: [{ cells: [{ text: 'keep' }] }] },
+      { name: 'Other', rows: [] },
+    ],
+  })
+  const parsed = toDocumentWithSource(bytes, 'xlsx')
+  const sheet = parsed.nodes.find(
+    (node) => node.metadata?.kind === 'sheet' && node.metadata.name === 'Visible'
+  )
+  const hidden = xlsxSetSheetVisibility(bytes, sheet.locator, 'hidden')
+  const hiddenDoc = toDocumentWithSource(hidden.bytes, 'xlsx')
+  assert.ok(hiddenDoc.nodes.some(
+    (node) => node.metadata?.kind === 'sheet'
+      && node.metadata.name === 'Visible'
+      && node.metadata.visibility === 'hidden'
+  ))
+  const veryHidden = xlsxSetSheetVisibility(hidden.bytes, sheet.locator, 'veryHidden')
+  const veryHiddenDoc = toDocumentWithSource(veryHidden.bytes, 'xlsx')
+  assert.ok(veryHiddenDoc.nodes.some(
+    (node) => node.metadata?.kind === 'sheet'
+      && node.metadata.name === 'Visible'
+      && node.metadata.visibility === 'veryHidden'
+  ))
+  assert.equal(
+    hidden.preservation.filter((entry) => !entry.byteIdentical).map((entry) => entry.part).join(),
+    'xl/workbook.xml'
+  )
 })
 
 test('spreadsheet existing-workbook layout operations use reader locators', async () => {

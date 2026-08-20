@@ -770,7 +770,11 @@ pub fn pptx_set_text_autofit(
         for tag in ["a:noAutofit", "a:spAutoFit", "a:normAutofit"] {
             body_pr = remove_elements(&body_pr, tag)?;
         }
-        body_pr = insert_before_end(&body_pr, "a:bodyPr", "<a:normAutofit/>")?;
+        if let Some(stripped) = body_pr.strip_suffix("/>") {
+            body_pr = format!("{stripped}><a:normAutofit/></a:bodyPr>");
+        } else {
+            body_pr = insert_before_end(&body_pr, "a:bodyPr", "<a:normAutofit/>")?;
+        }
         Ok(replace_range(body, start, end, &body_pr))
     })
 }
@@ -2205,6 +2209,25 @@ mod tests {
         assert!(xml.contains("id=\"12\" name=\"Body\" hidden=\"1\""));
         assert!(xml.contains("<p:sld") && xml.contains(" show=\"0\""));
         to_document_with_source(&bytes, Format::Pptx).unwrap();
+    }
+
+    #[test]
+    fn text_autofit_expands_a_self_closing_body_properties_tag() {
+        let bytes = fixture();
+        let original = archive_parts(&bytes).unwrap();
+        let slide = std::str::from_utf8(&original["ppt/slides/slide1.xml"])
+            .unwrap()
+            .replace(
+                "<a:bodyPr><a:noAutofit/></a:bodyPr>",
+                "<a:bodyPr rtlCol=\"0\"/>",
+            );
+        let bytes = with_slide(&bytes, &slide);
+        let body = locator(&bytes, SourceNodeKind::TextBody);
+        let (output, _) = pptx_set_text_autofit(&bytes, &body).unwrap();
+        let parts = archive_parts(&output).unwrap();
+        let xml = std::str::from_utf8(&parts["ppt/slides/slide1.xml"]).unwrap();
+        assert!(xml.contains("<a:bodyPr rtlCol=\"0\"><a:normAutofit/></a:bodyPr>"));
+        to_document_with_source(&output, Format::Pptx).unwrap();
     }
 
     #[test]

@@ -150,6 +150,36 @@ pub struct PptxProductionMetrics {
 }
 
 #[napi(object)]
+pub struct PptxThemeColor {
+    pub name: String,
+    pub value: String,
+}
+
+#[napi(object)]
+pub struct PptxSlideDesign {
+    pub slide_number: u32,
+    pub locator: SourceLocator,
+    pub background: Option<String>,
+    pub fonts: Vec<String>,
+}
+
+#[napi(object)]
+pub struct PptxDesignFacts {
+    pub theme_colors: Vec<PptxThemeColor>,
+    pub fonts: Vec<String>,
+    pub slides: Vec<PptxSlideDesign>,
+}
+
+#[napi(object)]
+pub struct DocxPackageInspect {
+    pub paragraphs: u32,
+    pub hyperlinks: u32,
+    pub tracked_changes: u32,
+    pub comments: u32,
+    pub hidden_runs: u32,
+}
+
+#[napi(object)]
 pub struct PptxSlideSnapshot {
     pub slide_number: u32,
     pub locator: SourceLocator,
@@ -226,6 +256,8 @@ pub struct SourceMetadata {
     pub order: Option<u32>,
     pub name: Option<String>,
     pub visibility: Option<String>,
+    pub protected: Option<bool>,
+    pub data_validation_count: Option<u32>,
     pub address: Option<String>,
     pub raw_value: Option<String>,
     pub displayed_value: Option<String>,
@@ -441,6 +473,13 @@ pub struct XlsxBuildSheet {
     pub visibility: Option<String>,
     pub protected: Option<bool>,
     pub frozen_rows: Option<u32>,
+    pub validations: Option<Vec<XlsxBuildValidation>>,
+}
+
+#[napi(object)]
+pub struct XlsxBuildValidation {
+    pub sqref: String,
+    pub formula: String,
 }
 
 #[napi(object)]
@@ -487,6 +526,20 @@ pub struct XlsxPackageEvidence {
     pub drawings: Vec<String>,
     pub vml_drawings: Vec<String>,
     pub control_properties: Vec<String>,
+    pub table_refs: Vec<String>,
+}
+
+#[napi(object)]
+pub struct XlsxSheetConstraints {
+    pub sheet_name: String,
+    pub protected: bool,
+    pub data_validation_count: u32,
+    pub hidden_state: String,
+}
+
+#[napi(object)]
+pub struct XlsxWorkbookConstraints {
+    pub sheets: Vec<XlsxSheetConstraints>,
 }
 
 #[napi(object)]
@@ -561,6 +614,15 @@ pub fn xlsx_build(spec: XlsxBuildWorkbook) -> Result<Uint8Array> {
                 visibility: build_visibility(sheet.visibility)?,
                 protected: sheet.protected.unwrap_or(false),
                 frozen_rows: sheet.frozen_rows.unwrap_or(0),
+                validations: sheet
+                    .validations
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|rule| anydoc::spreadsheet::XlsxBuildValidation {
+                        sqref: rule.sqref,
+                        formula: rule.formula,
+                    })
+                    .collect(),
             })
         })
         .collect::<Result<_>>()?;
@@ -597,6 +659,25 @@ pub fn xlsx_package_evidence(bytes: Uint8Array) -> Result<XlsxPackageEvidence> {
             drawings: value.drawings,
             vml_drawings: value.vml_drawings,
             control_properties: value.control_properties,
+            table_refs: value.table_refs,
+        })
+        .map_err(native_error)
+}
+
+#[napi]
+pub fn xlsx_inspect_workbook_constraints(bytes: Uint8Array) -> Result<XlsxWorkbookConstraints> {
+    anydoc::spreadsheet::xlsx_inspect_workbook_constraints(&bytes)
+        .map(|value| XlsxWorkbookConstraints {
+            sheets: value
+                .sheets
+                .into_iter()
+                .map(|sheet| XlsxSheetConstraints {
+                    sheet_name: sheet.name,
+                    protected: sheet.protected,
+                    data_validation_count: sheet.data_validation_count,
+                    hidden_state: visibility(sheet.visibility),
+                })
+                .collect(),
         })
         .map_err(native_error)
 }
@@ -608,6 +689,19 @@ pub fn xlsx_compare_packages(
     mutable_parts: Vec<String>,
 ) -> Result<XlsxPackageComparison> {
     anydoc::spreadsheet::xlsx_compare_packages(&source, &output, &mutable_parts)
+        .map(|value| XlsxPackageComparison {
+            passed: value.passed,
+            compared_part_count: value.compared_part_count,
+            mismatched_parts: value.mismatched_parts,
+            missing_parts: value.missing_parts,
+            extra_parts: value.extra_parts,
+        })
+        .map_err(native_error)
+}
+
+#[napi]
+pub fn xlsx_compare_cell_edit_packages(source: Uint8Array, output: Uint8Array) -> Result<XlsxPackageComparison> {
+    anydoc::spreadsheet::xlsx_compare_cell_edit_packages(&source, &output)
         .map(|value| XlsxPackageComparison {
             passed: value.passed,
             compared_part_count: value.compared_part_count,
@@ -819,6 +913,43 @@ pub fn pptx_production_metrics(
     })
 }
 
+/// Inspect theme colours, slide backgrounds and fonts as typed facts.
+#[napi]
+pub fn pptx_inspect_design(bytes: Uint8Array) -> Result<PptxDesignFacts> {
+    let value = anydoc::presentation_analysis::pptx_inspect_design(&bytes).map_err(native_error)?;
+    Ok(PptxDesignFacts {
+        theme_colors: value
+            .theme_colors
+            .into_iter()
+            .map(|color| PptxThemeColor { name: color.name, value: color.value })
+            .collect(),
+        fonts: value.fonts,
+        slides: value
+            .slides
+            .into_iter()
+            .map(|slide| PptxSlideDesign {
+                slide_number: slide.slide_number,
+                locator: slide.locator.into(),
+                background: slide.background,
+                fonts: slide.fonts,
+            })
+            .collect(),
+    })
+}
+
+/// Count DOCX paragraphs, hyperlinks, tracked changes, comments and hidden runs.
+#[napi]
+pub fn docx_inspect_package(bytes: Uint8Array) -> Result<DocxPackageInspect> {
+    let value = anydoc::office_read::docx_inspect_package(&bytes).map_err(native_error)?;
+    Ok(DocxPackageInspect {
+        paragraphs: value.paragraphs,
+        hyperlinks: value.hyperlinks,
+        tracked_changes: value.tracked_changes,
+        comments: value.comments,
+        hidden_runs: value.hidden_runs,
+    })
+}
+
 /// Compare 2 PowerPoint byte streams and return typed slide-level evidence.
 #[napi]
 pub fn pptx_compare(
@@ -1022,11 +1153,13 @@ fn metadata(value: model::SourceMetadata) -> SourceMetadata {
             out.format = Some(format);
             out.capabilities = Some(capabilities);
         }
-        M::Sheet { order, name, visibility: v } => {
+        M::Sheet { order, name, visibility: v, protected, data_validation_count } => {
             out.kind = "sheet".into();
             out.order = Some(order);
             out.name = Some(name);
             out.visibility = Some(visibility(v));
+            out.protected = Some(protected);
+            out.data_validation_count = Some(data_validation_count);
         }
         M::Cell(cell) => {
             out.kind = "cell".into();
@@ -1797,6 +1930,21 @@ pub fn xlsx_rename_sheet(
 }
 
 #[napi]
+pub fn xlsx_set_sheet_visibility(
+    bytes: Uint8Array,
+    sheet: SourceLocator,
+    visibility: String,
+) -> Result<WriteResult> {
+    anydoc::spreadsheet::xlsx_set_sheet_visibility(
+        &bytes,
+        &sheet.try_into()?,
+        build_visibility(Some(visibility))?,
+    )
+    .map(written)
+    .map_err(native_error)
+}
+
+#[napi]
 pub fn xlsx_style_cell_at(
     bytes: Uint8Array,
     sheet: SourceLocator,
@@ -2244,6 +2392,23 @@ pub fn apply_edits(bytes: Uint8Array, edits: Vec<BatchEdit>) -> Result<WriteResu
                     &current,
                     &locator()?,
                     &required(edit.reference, "reference", &operation)?,
+                )
+                .map_err(native_error)?;
+                preservation = ledger(value.1);
+                value.0
+            }
+            "xlsxSetSheetHidden" => {
+                let visibility = if let Some(text) = edit.text {
+                    build_visibility(Some(text))?
+                } else if required(edit.hidden, "hidden", &operation)? {
+                    model::SpreadsheetSheetVisibility::Hidden
+                } else {
+                    model::SpreadsheetSheetVisibility::Visible
+                };
+                let value = anydoc::spreadsheet::xlsx_set_sheet_visibility(
+                    &current,
+                    &locator()?,
+                    visibility,
                 )
                 .map_err(native_error)?;
                 preservation = ledger(value.1);

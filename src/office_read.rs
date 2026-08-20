@@ -1,6 +1,10 @@
 //! Convenience projections used by Glinda's Word callers.
 
-use crate::model::{Block, CellSlot, Inline, LinkTarget, inlines_to_plain_text};
+use crate::model::{
+    Block, CellSlot, Inline, LinkTarget, SourceNodeKind, inlines_to_plain_text,
+};
+use crate::package::Package;
+use crate::package::xml::ns;
 use crate::{ConvertError, Format, to_document_with_source};
 
 /// One Heading 1 section and the number of following blocks it owns.
@@ -119,6 +123,61 @@ pub fn docx_hyperlinks(bytes: &[u8]) -> Result<Vec<DocumentHyperlink>, ConvertEr
     Ok(links)
 }
 
+/// Counted package facts Glinda needs without leaking Word XML.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DocxPackageInspect {
+    /// Native paragraphs retained by [`crate::to_document_with_source`].
+    pub paragraphs: u32,
+    /// Visible hyperlinks in the normalized document.
+    pub hyperlinks: u32,
+    /// `w:ins`, `w:del`, `w:moveFrom` and `w:moveTo` markers.
+    pub tracked_changes: u32,
+    /// `w:comment` entries in comments.xml.
+    pub comments: u32,
+    /// Runs whose `w:rPr` contains `w:vanish`.
+    pub hidden_runs: u32,
+}
+
+/// Inspect DOCX paragraphs, hyperlinks, revisions, comments and hidden runs.
+pub fn docx_inspect_package(bytes: &[u8]) -> Result<DocxPackageInspect, ConvertError> {
+    let parsed = to_document_with_source(bytes, Format::Docx)?;
+    let paragraphs = parsed
+        .source
+        .nodes
+        .iter()
+        .filter(|node| node.locator.kind == SourceNodeKind::Paragraph)
+        .count() as u32;
+    let mut links = Vec::new();
+    links_in_blocks(&parsed.document.blocks, &mut links);
+    let mut pkg = Package::open(bytes).map_err(|error| {
+        crate::package::archive::probe_ole(bytes).unwrap_or(error)
+    })?;
+    let document = pkg.required_xml_part("word/document.xml")?;
+    let tracked_changes = [
+        document.descendants(ns::W, "ins").count(),
+        document.descendants(ns::W, "del").count(),
+        document.descendants(ns::W, "moveFrom").count(),
+        document.descendants(ns::W, "moveTo").count(),
+    ]
+    .into_iter()
+    .sum::<usize>() as u32;
+    let hidden_runs = document
+        .descendants(ns::W, "r")
+        .filter(|run| run.find(ns::W, "rPr").and_then(|pr| pr.find(ns::W, "vanish")).is_some())
+        .count() as u32;
+    let comments = pkg
+        .optional_xml_part("word/comments.xml")?
+        .map(|tree| tree.descendants(ns::W, "comment").count() as u32)
+        .unwrap_or(0);
+    Ok(DocxPackageInspect {
+        paragraphs,
+        hyperlinks: links.len() as u32,
+        tracked_changes,
+        comments,
+        hidden_runs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +200,57 @@ mod tests {
             ]
         );
         assert_eq!(docx_tables(&bytes).unwrap()[0][0], ["A", "B"]);
+    }
+
+    #[test]
+    fn inspect_package_counts_paragraphs_from_created_docx() {
+        let bytes = docx_create(&[
+            DocxCreateBlock::Paragraph("One".into()),
+            DocxCreateBlock::Paragraph("Two".into()),
+        ])
+        .unwrap();
+        let facts = docx_inspect_package(&bytes).unwrap();
+        assert_eq!(facts.paragraphs, 2);
+        assert_eq!(facts.hyperlinks, 0);
+        assert_eq!(facts.tracked_changes, 0);
+        assert_eq!(facts.comments, 0);
+        assert_eq!(facts.hidden_runs, 0);
+        to_document_with_source(&bytes, Format::Docx).unwrap();
+    }
+
+    #[test]
+    fn inspect_package_counts_revisions_comments_and_hidden_runs() {
+        const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let document = format!(
+            r#"<w:document {W}><w:body>
+            <w:p><w:r><w:t>visible</w:t></w:r>
+            <w:r><w:rPr><w:vanish/></w:rPr><w:t>secret</w:t></w:r>
+            <w:ins w:id="1"><w:r><w:t>added</w:t></w:r></w:ins>
+            <w:del w:id="2"><w:r><w:delText>gone</w:delText></w:r></w:del>
+            </w:p></w:body></w:document>"#
+        );
+        let comments = format!(
+            r#"<w:comments {W}><w:comment w:id="1"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment></w:comments>"#
+        );
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("word/document.xml", document.as_str()),
+            ("word/comments.xml", comments.as_str()),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut writer, body.as_bytes()).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        let facts = docx_inspect_package(&bytes).unwrap();
+        assert_eq!(facts.paragraphs, 1);
+        assert_eq!(facts.tracked_changes, 2);
+        assert_eq!(facts.comments, 1);
+        assert_eq!(facts.hidden_runs, 1);
+    }
+
+    #[test]
+    fn inspect_package_rejects_malformed_bytes() {
+        assert!(docx_inspect_package(b"not-a-docx").is_err());
     }
 }
