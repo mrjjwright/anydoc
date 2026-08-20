@@ -65,6 +65,24 @@ test('positioned DOCX creation retains the dump page and text contract', () => {
   assert.equal(parsed.nodes.some((node) => node.text === 'Hello & world'), true)
 })
 
+test('DOCX report layout features cross the Node boundary', () => {
+  const bytes = docxCreate([{ kind: 'paragraph', text: 'No images' }])
+  const header = binding.docxNormalizeFragmentedHeader(bytes)
+  assert.equal(header.changed, false)
+  assert.equal(header.imageCount, 0)
+  const pages = binding.docxSplitImagesIntoPages(header.bytes)
+  assert.equal(pages.changed, false)
+  assert.equal(pages.imageCount, 0)
+  const fitted = binding.docxFitImages(pages.bytes, 3_291_840)
+  assert.equal(fitted.fitted, 0)
+  assert.equal(toDocumentWithSource(fitted.bytes, 'docx').document.blocks.length, 1)
+  for (const call of [
+    () => binding.docxNormalizeFragmentedHeader(Buffer.from('bad')),
+    () => binding.docxSplitImagesIntoPages(Buffer.from('bad')),
+    () => binding.docxFitImages(Buffer.from('bad'), 3_291_840),
+  ]) assert.throws(call)
+})
+
 test('worksheet images and exact package evidence are exposed through Node', () => {
   const input = xlsxBuild({ sheets: [{ name: 'Glossary', rows: [] }] })
   const parsed = toDocumentWithSource(input, 'xlsx')

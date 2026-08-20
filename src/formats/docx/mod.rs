@@ -329,6 +329,18 @@ pub fn expand_image_caption_pairs(
     edit::expand_image_caption_pairs(bytes, caption, items, para_ids)
 }
 
+pub fn normalize_fragmented_header(bytes: &[u8]) -> Result<(Vec<u8>, bool, usize), ConvertError> {
+    edit::normalize_fragmented_header(bytes)
+}
+
+pub fn split_images_into_pages(bytes: &[u8]) -> Result<(Vec<u8>, bool, usize), ConvertError> {
+    edit::split_images_into_pages(bytes)
+}
+
+pub fn fit_images(bytes: &[u8], width_emu: u64) -> Result<(Vec<u8>, usize), ConvertError> {
+    edit::fit_images(bytes, width_emu)
+}
+
 /// Path of a typed related part, resolved against the main part; falls back
 /// to the conventional sibling name when the relationship is absent.
 fn typed_part_path(rels: &Relationships, base: &str, rel_type: &str, fallback: &str) -> String {

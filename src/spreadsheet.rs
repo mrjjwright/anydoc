@@ -762,13 +762,7 @@ pub fn xlsx_set_sheet_visibility(
         .get("xl/workbook.xml")
         .ok_or_else(|| ConvertError::MissingPart { part: "xl/workbook.xml".into() })?;
     let changed = rewrite_sheet_visibility(workbook, name, visibility)?;
-    write_changed_part(
-        bytes,
-        &original,
-        "xl/workbook.xml",
-        &changed,
-        "addressed sheet visibility",
-    )
+    write_changed_part(bytes, &original, "xl/workbook.xml", &changed, "addressed sheet visibility")
 }
 
 /// Apply the fill and wrapping style used by Glinda's existing template writers.
@@ -1569,8 +1563,7 @@ fn table_ref(xml: &[u8]) -> Option<String> {
     loop {
         match reader.read_event().ok()? {
             Event::Start(start) | Event::Empty(start) if start.name().as_ref() == b"table" => {
-                return attribute(&start, b"ref")
-                    .and_then(|value| String::from_utf8(value).ok());
+                return attribute(&start, b"ref").and_then(|value| String::from_utf8(value).ok());
             }
             Event::Eof => return None,
             _ => {}
@@ -3378,11 +3371,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &sheet.metadata,
-            Some(SourceMetadata::Sheet {
-                protected: true,
-                data_validation_count: 1,
-                ..
-            })
+            Some(SourceMetadata::Sheet { protected: true, data_validation_count: 1, .. })
         ));
     }
 
@@ -3465,20 +3454,25 @@ mod tests {
             native_name: Some("Missing".into()),
             path: vec![0],
         };
-        assert!(xlsx_set_sheet_visibility(b"not-zip", &sheet, SpreadsheetSheetVisibility::Hidden)
-            .is_err());
+        assert!(
+            xlsx_set_sheet_visibility(b"not-zip", &sheet, SpreadsheetSheetVisibility::Hidden)
+                .is_err()
+        );
         let bytes = xlsx_build(&XlsxBuildWorkbook {
             sheets: vec![XlsxBuildSheet { name: "Present".into(), ..Default::default() }],
             ..Default::default()
         })
         .unwrap();
-        assert!(xlsx_set_sheet_visibility(&bytes, &sheet, SpreadsheetSheetVisibility::Hidden)
-            .is_err());
+        assert!(
+            xlsx_set_sheet_visibility(&bytes, &sheet, SpreadsheetSheetVisibility::Hidden).is_err()
+        );
         let mut not_sheet = sheet.clone();
         not_sheet.kind = SourceNodeKind::Workbook;
         not_sheet.native_name = Some("Present".into());
-        assert!(xlsx_set_sheet_visibility(&bytes, &not_sheet, SpreadsheetSheetVisibility::Hidden)
-            .is_err());
+        assert!(
+            xlsx_set_sheet_visibility(&bytes, &not_sheet, SpreadsheetSheetVisibility::Hidden)
+                .is_err()
+        );
     }
 
     #[test]
@@ -3855,12 +3849,10 @@ mod tests {
             native_name: Some("Missing".into()),
             path: vec![0],
         };
-        assert!(xlsx_set_sheet_visibility(
-            b"not-an-xlsx",
-            &locator,
-            SpreadsheetSheetVisibility::Hidden
-        )
-        .is_err());
+        assert!(
+            xlsx_set_sheet_visibility(b"not-an-xlsx", &locator, SpreadsheetSheetVisibility::Hidden)
+                .is_err()
+        );
     }
 
     #[test]

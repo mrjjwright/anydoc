@@ -166,3 +166,17 @@ pub fn docx_expand_image_caption_pairs(
 ) -> Result<Vec<u8>, ConvertError> {
     docx::expand_image_caption_pairs(bytes, caption, items, para_ids)
 }
+
+pub fn docx_normalize_fragmented_header(
+    bytes: &[u8],
+) -> Result<(Vec<u8>, bool, usize), ConvertError> {
+    docx::normalize_fragmented_header(bytes)
+}
+
+pub fn docx_split_images_into_pages(bytes: &[u8]) -> Result<(Vec<u8>, bool, usize), ConvertError> {
+    docx::split_images_into_pages(bytes)
+}
+
+pub fn docx_fit_images(bytes: &[u8], width_emu: u64) -> Result<(Vec<u8>, usize), ConvertError> {
+    docx::fit_images(bytes, width_emu)
+}

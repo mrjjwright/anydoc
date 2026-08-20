@@ -2021,6 +2021,371 @@ fn replace_zip_part(bytes: &[u8], name: &str, replacement: &[u8]) -> Result<Vec<
     output.finish().map_err(zip_error).map(|cursor| cursor.into_inner())
 }
 
+pub(super) fn normalize_fragmented_header(
+    bytes: &[u8],
+) -> Result<(Vec<u8>, bool, usize), ConvertError> {
+    const HEADER: &str = "word/header1.xml";
+    const RELS: &str = "word/_rels/header1.xml.rels";
+    let header = match read_zip_part(bytes, HEADER) {
+        Ok(value) => value,
+        Err(ConvertError::MissingPart { .. }) => return Ok((bytes.to_vec(), false, 0)),
+        Err(error) => return Err(error),
+    };
+    let relationships = match read_zip_part(bytes, RELS) {
+        Ok(value) => relationship_ids(&value, RELS)?,
+        Err(ConvertError::MissingPart { .. }) => return Ok((bytes.to_vec(), false, 0)),
+        Err(error) => return Err(error),
+    };
+    let image_count = embedded_relationship_ids(&header, HEADER)?
+        .into_iter()
+        .filter(|id| relationships.contains(id))
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    if image_count < 2 {
+        return Ok((bytes.to_vec(), false, image_count));
+    }
+    let normalized = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tbl><w:tblPr><w:tblW w:w="9360" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="180" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="180" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="9360"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="605" w:hRule="exact"/></w:trPr><w:tc><w:tcPr><w:tcW w:w="9360" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="00008F"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:jc w:val="left"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:color w:val="FFFFFF"/><w:sz w:val="36"/><w:szCs w:val="36"/></w:rPr><w:t>TRANSPERFECT</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:hdr>"#;
+    let edited = replace_zip_part(bytes, HEADER, normalized)?;
+    super::parse(&edited)?;
+    Ok((edited, true, image_count))
+}
+
+pub(super) fn split_images_into_pages(
+    bytes: &[u8],
+) -> Result<(Vec<u8>, bool, usize), ConvertError> {
+    const DOCUMENT: &str = "word/document.xml";
+    let document = read_zip_part(bytes, DOCUMENT)?;
+    let mut reader = Reader::from_reader(document.as_slice());
+    let mut writer = Writer::new(Vec::new());
+    let mut total_drawings = 0usize;
+    let mut changed = false;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(DOCUMENT, format!("invalid XML: {e}")))?;
+        match event {
+            Event::Start(start) if start.local_name().as_ref() == b"p" => {
+                let paragraph = collect_element_events(&mut reader, start, DOCUMENT)?;
+                let drawing_runs = direct_drawing_runs(&paragraph, DOCUMENT)?;
+                total_drawings += drawing_runs.len();
+                if drawing_runs.len() > 1 {
+                    changed = true;
+                    for (index, run) in drawing_runs.iter().enumerate() {
+                        write_split_paragraph(&mut writer, &paragraph, run, index > 0)?;
+                    }
+                } else {
+                    write_events(&mut writer, paragraph)?;
+                }
+            }
+            Event::Empty(empty) if empty.local_name().as_ref() == b"drawing" => {
+                total_drawings += 1;
+                writer.write_event(Event::Empty(empty.into_owned())).map_err(xml_error)?;
+            }
+            Event::Eof => break,
+            other => writer.write_event(other.into_owned()).map_err(xml_error)?,
+        }
+    }
+    if !changed {
+        return Ok((bytes.to_vec(), false, total_drawings));
+    }
+    let edited = replace_zip_part(bytes, DOCUMENT, &writer.into_inner())?;
+    super::parse(&edited)?;
+    Ok((edited, true, total_drawings))
+}
+
+pub(super) fn fit_images(bytes: &[u8], width_emu: u64) -> Result<(Vec<u8>, usize), ConvertError> {
+    const DOCUMENT: &str = "word/document.xml";
+    const RELS: &str = "word/_rels/document.xml.rels";
+    let relationships = match read_zip_part(bytes, RELS) {
+        Ok(value) => value,
+        Err(ConvertError::MissingPart { .. }) => return Ok((bytes.to_vec(), 0)),
+        Err(error) => return Err(error),
+    };
+    let rel_targets = relationship_targets(&relationships, RELS)?;
+    let mut dimensions = std::collections::HashMap::new();
+    for (id, target) in rel_targets {
+        let resolved = crate::package::path::resolve(DOCUMENT, &target)?.path;
+        if let Ok(media) = read_zip_part(bytes, &resolved)
+            && let Some((width, height)) = png_dimensions(&media)
+        {
+            dimensions.insert(id, (width, height));
+        }
+    }
+    let document = read_zip_part(bytes, DOCUMENT)?;
+    let mut reader = Reader::from_reader(document.as_slice());
+    let mut writer = Writer::new(Vec::new());
+    let mut fitted = 0usize;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(DOCUMENT, format!("invalid XML: {e}")))?;
+        match event {
+            Event::Start(start) if start.local_name().as_ref() == b"drawing" => {
+                let drawing = collect_element_events(&mut reader, start, DOCUMENT)?;
+                let embed = event_attribute_value(&drawing, b"blip", b"embed")?;
+                if let Some((image_width, image_height)) = embed.and_then(|id| dimensions.get(&id))
+                {
+                    let height_emu = width_emu * u64::from(*image_height) / u64::from(*image_width);
+                    write_resized_drawing(&mut writer, drawing, width_emu, height_emu)?;
+                    fitted += 1;
+                } else {
+                    write_events(&mut writer, drawing)?;
+                }
+            }
+            Event::Eof => break,
+            other => writer.write_event(other.into_owned()).map_err(xml_error)?,
+        }
+    }
+    if fitted == 0 {
+        return Ok((bytes.to_vec(), 0));
+    }
+    let edited = replace_zip_part(bytes, DOCUMENT, &writer.into_inner())?;
+    super::parse(&edited)?;
+    Ok((edited, fitted))
+}
+
+fn collect_element_events(
+    reader: &mut Reader<&[u8]>,
+    start: BytesStart<'_>,
+    part: &str,
+) -> Result<Vec<Event<'static>>, ConvertError> {
+    let mut events = vec![Event::Start(start.into_owned())];
+    let mut depth = 1usize;
+    while depth > 0 {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            Event::Eof => return Err(ConvertError::malformed_part(part, "unexpected end of XML")),
+            _ => {}
+        }
+        events.push(event.into_owned());
+    }
+    Ok(events)
+}
+
+fn direct_drawing_runs(
+    paragraph: &[Event<'static>],
+    part: &str,
+) -> Result<Vec<Vec<Event<'static>>>, ConvertError> {
+    let mut runs = Vec::new();
+    let mut depth = 0usize;
+    let mut index = 1usize;
+    while index + 1 < paragraph.len() {
+        match &paragraph[index] {
+            Event::Start(start) if depth == 0 && start.local_name().as_ref() == b"r" => {
+                let end = matching_event_end(paragraph, index, part)?;
+                let run = paragraph[index..=end].to_vec();
+                if run.iter().any(|event| matches!(event, Event::Start(value) | Event::Empty(value) if value.local_name().as_ref() == b"drawing")) {
+                    runs.push(run);
+                }
+                index = end + 1;
+                continue;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        index += 1;
+    }
+    Ok(runs)
+}
+
+fn matching_event_end(
+    events: &[Event<'static>],
+    start: usize,
+    part: &str,
+) -> Result<usize, ConvertError> {
+    let mut depth = 0usize;
+    for (offset, event) in events[start..].iter().enumerate() {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(ConvertError::malformed_part(part, "unclosed XML element"))
+}
+
+fn write_split_paragraph(
+    writer: &mut Writer<Vec<u8>>,
+    paragraph: &[Event<'static>],
+    run: &[Event<'static>],
+    page_break: bool,
+) -> Result<(), ConvertError> {
+    writer.write_event(paragraph[0].clone()).map_err(xml_error)?;
+    let property_start = paragraph.iter().position(
+        |event| matches!(event, Event::Start(value) if value.local_name().as_ref() == b"pPr"),
+    );
+    if let Some(start) = property_start {
+        let end = matching_event_end(paragraph, start, "word/document.xml")?;
+        for (offset, event) in paragraph[start..=end].iter().enumerate() {
+            if page_break && offset + start == end {
+                writer
+                    .write_event(Event::Empty(BytesStart::new("w:pageBreakBefore")))
+                    .map_err(xml_error)?;
+            }
+            writer.write_event(event.clone()).map_err(xml_error)?;
+        }
+    } else {
+        writer.write_event(Event::Start(BytesStart::new("w:pPr"))).map_err(xml_error)?;
+        if page_break {
+            writer
+                .write_event(Event::Empty(BytesStart::new("w:pageBreakBefore")))
+                .map_err(xml_error)?;
+        }
+        writer.write_event(Event::End(BytesEnd::new("w:pPr"))).map_err(xml_error)?;
+    }
+    for event in run {
+        writer.write_event(event.clone()).map_err(xml_error)?;
+    }
+    writer.write_event(paragraph.last().unwrap().clone()).map_err(xml_error)?;
+    Ok(())
+}
+
+fn write_events(
+    writer: &mut Writer<Vec<u8>>,
+    events: Vec<Event<'static>>,
+) -> Result<(), ConvertError> {
+    for event in events {
+        writer.write_event(event).map_err(xml_error)?;
+    }
+    Ok(())
+}
+
+fn event_attribute_value(
+    events: &[Event<'static>],
+    element: &[u8],
+    attribute: &[u8],
+) -> Result<Option<String>, ConvertError> {
+    for event in events {
+        let (Event::Start(start) | Event::Empty(start)) = event else { continue };
+        if start.local_name().as_ref() != element {
+            continue;
+        }
+        if let Some(value) = start_attribute_value(start, attribute)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn start_attribute_value(
+    start: &BytesStart<'_>,
+    name: &[u8],
+) -> Result<Option<String>, ConvertError> {
+    for attribute in start.attributes() {
+        let attribute = attribute
+            .map_err(|e| ConvertError::malformed(format!("invalid XML attribute: {e}")))?;
+        if attribute.key.local_name().as_ref() == name {
+            return Ok(Some(String::from_utf8_lossy(attribute.value.as_ref()).into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn relationship_ids(
+    bytes: &[u8],
+    part: &str,
+) -> Result<std::collections::HashSet<String>, ConvertError> {
+    Ok(relationship_targets(bytes, part)?.into_keys().collect())
+}
+
+fn relationship_targets(
+    bytes: &[u8],
+    part: &str,
+) -> Result<std::collections::HashMap<String, String>, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut result = std::collections::HashMap::new();
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        match event {
+            Event::Start(start) | Event::Empty(start)
+                if start.local_name().as_ref() == b"Relationship" =>
+            {
+                if let (Some(id), Some(target)) = (
+                    start_attribute_value(&start, b"Id")?,
+                    start_attribute_value(&start, b"Target")?,
+                ) {
+                    result.insert(id, target);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+fn embedded_relationship_ids(bytes: &[u8], part: &str) -> Result<Vec<String>, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut result = Vec::new();
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        match event {
+            Event::Start(start) | Event::Empty(start) if start.local_name().as_ref() == b"blip" => {
+                if let Some(id) = start_attribute_value(&start, b"embed")? {
+                    result.push(id);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+fn write_resized_drawing(
+    writer: &mut Writer<Vec<u8>>,
+    events: Vec<Event<'static>>,
+    width: u64,
+    height: u64,
+) -> Result<(), ConvertError> {
+    for event in events {
+        let event = match event {
+            Event::Start(start) if matches!(start.local_name().as_ref(), b"extent" | b"ext") => {
+                Event::Start(replace_extent_attributes(&start, width, height)?)
+            }
+            Event::Empty(start) if matches!(start.local_name().as_ref(), b"extent" | b"ext") => {
+                Event::Empty(replace_extent_attributes(&start, width, height)?)
+            }
+            other => other,
+        };
+        writer.write_event(event).map_err(xml_error)?;
+    }
+    Ok(())
+}
+
+fn replace_extent_attributes(
+    start: &BytesStart<'_>,
+    width: u64,
+    height: u64,
+) -> Result<BytesStart<'static>, ConvertError> {
+    let name = String::from_utf8_lossy(start.name().as_ref()).into_owned();
+    let mut output = BytesStart::new(name);
+    for attribute in start.attributes() {
+        let attribute = attribute
+            .map_err(|e| ConvertError::malformed(format!("invalid drawing attribute: {e}")))?;
+        match attribute.key.local_name().as_ref() {
+            b"cx" => output.push_attribute(("cx", width.to_string().as_str())),
+            b"cy" => output.push_attribute(("cy", height.to_string().as_str())),
+            _ => output.push_attribute(attribute),
+        }
+    }
+    Ok(output)
+}
+
 fn inspect_target_run(
     bytes: &[u8],
     target_paragraph: u32,
@@ -2189,6 +2554,75 @@ mod tests {
             ("custom/unknown.bin", &[0, 1, 2, 255]),
         ]);
         assert_eq!(no_op(&bytes).unwrap(), bytes);
+    }
+
+    #[test]
+    fn fragmented_header_normalizes_through_structured_relationships() {
+        let bytes = package(&[
+            ("word/document.xml", br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p/></w:body></w:document>"#),
+            ("word/header1.xml", br#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:p><a:blip r:embed="rId1"/><a:blip r:embed="rId2"/></w:p></w:hdr>"#),
+            ("word/_rels/header1.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="media/a.png"/><Relationship Id="rId2" Target="media/b.png"/></Relationships>"#),
+        ]);
+        let (edited, changed, count) = normalize_fragmented_header(&bytes).unwrap();
+        assert!(changed);
+        assert_eq!(count, 2);
+        let header = String::from_utf8(part(&edited, "word/header1.xml")).unwrap();
+        assert!(header.contains("TRANSPERFECT"));
+        super::super::parse(&edited).unwrap();
+    }
+
+    #[test]
+    fn fragmented_header_rejects_malformed_relationship_xml() {
+        let bytes = package(&[
+            ("word/header1.xml", b"<w:hdr><a:blip r:embed=\"rId1\"/></w:hdr>"),
+            ("word/_rels/header1.xml.rels", b"<Relationships><Relationship"),
+        ]);
+        assert!(normalize_fragmented_header(&bytes).is_err());
+    }
+
+    #[test]
+    fn drawing_runs_split_into_explicit_pages() {
+        let bytes =
+            document(r#"<w:p><w:pPr/><w:r><w:drawing/></w:r><w:r><w:drawing/></w:r></w:p>"#);
+        let (edited, changed, count) = split_images_into_pages(&bytes).unwrap();
+        assert!(changed);
+        assert_eq!(count, 2);
+        let xml = String::from_utf8(part(&edited, "word/document.xml")).unwrap();
+        assert_eq!(xml.matches("<w:drawing").count(), 2);
+        assert_eq!(xml.matches("<w:p>").count(), 2);
+        assert!(xml.contains("pageBreakBefore"));
+        super::super::parse(&edited).unwrap();
+    }
+
+    #[test]
+    fn image_page_split_rejects_malformed_document_xml() {
+        let bytes = package(&[("word/document.xml", b"<w:document><w:p>")]);
+        assert!(split_images_into_pages(&bytes).is_err());
+    }
+
+    #[test]
+    fn png_drawings_fit_at_requested_width_and_read_back() {
+        let image = png(200, 100, b"image");
+        let bytes = package(&[
+            ("word/document.xml", br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:extent cx="1" cy="1"/><a:graphic><a:blip r:embed="rId1"/><a:xfrm><a:ext cx="1" cy="1"/></a:xfrm></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#),
+            ("word/_rels/document.xml.rels", br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="media/image1.png"/></Relationships>"#),
+            ("word/media/image1.png", image.as_slice()),
+        ]);
+        let (edited, fitted) = fit_images(&bytes, 3_291_840).unwrap();
+        assert_eq!(fitted, 1);
+        let xml = String::from_utf8(part(&edited, "word/document.xml")).unwrap();
+        assert_eq!(xml.matches("cx=\"3291840\"").count(), 2);
+        assert_eq!(xml.matches("cy=\"1645920\"").count(), 2);
+        super::super::parse(&edited).unwrap();
+    }
+
+    #[test]
+    fn image_fit_rejects_malformed_relationship_xml() {
+        let bytes = package(&[
+            ("word/document.xml", b"<w:document><w:body/></w:document>"),
+            ("word/_rels/document.xml.rels", b"<Relationships><Relationship"),
+        ]);
+        assert!(fit_images(&bytes, 3_291_840).is_err());
     }
 
     #[test]

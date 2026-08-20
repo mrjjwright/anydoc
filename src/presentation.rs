@@ -2217,10 +2217,7 @@ mod tests {
         let original = archive_parts(&bytes).unwrap();
         let slide = std::str::from_utf8(&original["ppt/slides/slide1.xml"])
             .unwrap()
-            .replace(
-                "<a:bodyPr><a:noAutofit/></a:bodyPr>",
-                "<a:bodyPr rtlCol=\"0\"/>",
-            );
+            .replace("<a:bodyPr><a:noAutofit/></a:bodyPr>", "<a:bodyPr rtlCol=\"0\"/>");
         let bytes = with_slide(&bytes, &slide);
         let body = locator(&bytes, SourceNodeKind::TextBody);
         let (output, _) = pptx_set_text_autofit(&bytes, &body).unwrap();

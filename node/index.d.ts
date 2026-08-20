@@ -182,12 +182,33 @@ export declare function docxExpandTableRowGroup(bytes: Uint8Array, locator: Sour
 
 export declare function docxFillTableRowCells(bytes: Uint8Array, locator: SourceLocator, cells: Array<string | undefined | null>): Uint8Array
 
+export declare function docxFitImages(bytes: Uint8Array, widthEmu: number): DocxImageFitResult
+
+export interface DocxHeaderNormalizationResult {
+  bytes: Uint8Array
+  changed: boolean
+  imageCount: number
+}
+
+export interface DocxImageFitResult {
+  bytes: Uint8Array
+  fitted: number
+}
+
+export interface DocxImagePaginationResult {
+  bytes: Uint8Array
+  changed: boolean
+  imageCount: number
+}
+
 export declare function docxInsertParagraphAfter(bytes: Uint8Array, locator: SourceLocator, paraId: string, text: string): Uint8Array
 
 /** Count DOCX paragraphs, hyperlinks, tracked changes, comments and hidden runs. */
 export declare function docxInspectPackage(bytes: Uint8Array): DocxPackageInspect
 
 export declare function docxNoop(bytes: Uint8Array): Uint8Array
+
+export declare function docxNormalizeFragmentedHeader(bytes: Uint8Array): DocxHeaderNormalizationResult
 
 export interface DocxPackageInspect {
   paragraphs: number
@@ -204,6 +225,8 @@ export declare function docxReplaceParagraphMarked(bytes: Uint8Array, locator: S
 export declare function docxReplaceRunText(bytes: Uint8Array, locator: SourceLocator, text: string): Uint8Array
 
 export declare function docxSetParagraphLevel(bytes: Uint8Array, locator: SourceLocator, level: number): Uint8Array
+
+export declare function docxSplitImagesIntoPages(bytes: Uint8Array): DocxImagePaginationResult
 
 /**
  * Input format, named after the extension that identifies it. Container

@@ -411,7 +411,8 @@ pub struct PptxSlideDesign {
 /// Inspect theme colours, slide backgrounds and fonts without returning XML.
 pub fn pptx_inspect_design(bytes: &[u8]) -> Result<PptxDesignFacts, ConvertError> {
     let parts = archive_parts(bytes)?;
-    let theme_xml = parts.iter().find(|(name, _)| name.starts_with("ppt/theme/") && name.ends_with(".xml"));
+    let theme_xml =
+        parts.iter().find(|(name, _)| name.starts_with("ppt/theme/") && name.ends_with(".xml"));
     let mut theme_colors = Vec::new();
     let mut fonts = Vec::new();
     if let Some((_, xml)) = theme_xml {
@@ -441,10 +442,7 @@ pub fn pptx_inspect_design(bytes: &[u8]) -> Result<PptxDesignFacts, ConvertError
         let background = root
             .first_descendant(ns::P, "bg")
             .and_then(color_token)
-            .or_else(|| {
-                root.first_descendant(ns::P, "bgPr")
-                    .and_then(color_token)
-            });
+            .or_else(|| root.first_descendant(ns::P, "bgPr").and_then(color_token));
         let mut slide_fonts = Vec::new();
         for latin in root.descendants_any("latin") {
             if let Some(face) = latin.attr_any("typeface")
@@ -479,9 +477,7 @@ fn color_token(element: &Element) -> Option<String> {
                 .and_then(|color| color.attr_any("lastClr").or_else(|| color.attr_any("val")))
         })
         .or_else(|| {
-            element
-                .first_descendant(ns::A, "schemeClr")
-                .and_then(|color| color.attr_any("val"))
+            element.first_descendant(ns::A, "schemeClr").and_then(|color| color.attr_any("val"))
         })
         .map(str::to_string)
 }
@@ -647,8 +643,12 @@ mod tests {
     fn inspect_design_reads_theme_colors_background_and_fonts() {
         let bytes = design_deck();
         let facts = pptx_inspect_design(&bytes).unwrap();
-        assert!(facts.theme_colors.iter().any(|color| color.name == "dk1" && color.value == "000000"));
-        assert!(facts.theme_colors.iter().any(|color| color.name == "lt1" && color.value == "FFFFFF"));
+        assert!(
+            facts.theme_colors.iter().any(|color| color.name == "dk1" && color.value == "000000")
+        );
+        assert!(
+            facts.theme_colors.iter().any(|color| color.name == "lt1" && color.value == "FFFFFF")
+        );
         assert!(facts.fonts.iter().any(|font| font == "Calibri"));
         assert!(facts.fonts.iter().any(|font| font == "Arial"));
         assert_eq!(facts.slides.len(), 1);

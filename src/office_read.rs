@@ -1,8 +1,6 @@
 //! Convenience projections used by Glinda's Word callers.
 
-use crate::model::{
-    Block, CellSlot, Inline, LinkTarget, SourceNodeKind, inlines_to_plain_text,
-};
+use crate::model::{Block, CellSlot, Inline, LinkTarget, SourceNodeKind, inlines_to_plain_text};
 use crate::package::Package;
 use crate::package::xml::ns;
 use crate::{ConvertError, Format, to_document_with_source};
@@ -149,9 +147,8 @@ pub fn docx_inspect_package(bytes: &[u8]) -> Result<DocxPackageInspect, ConvertE
         .count() as u32;
     let mut links = Vec::new();
     links_in_blocks(&parsed.document.blocks, &mut links);
-    let mut pkg = Package::open(bytes).map_err(|error| {
-        crate::package::archive::probe_ole(bytes).unwrap_or(error)
-    })?;
+    let mut pkg = Package::open(bytes)
+        .map_err(|error| crate::package::archive::probe_ole(bytes).unwrap_or(error))?;
     let document = pkg.required_xml_part("word/document.xml")?;
     let tracked_changes = [
         document.descendants(ns::W, "ins").count(),
@@ -234,10 +231,9 @@ mod tests {
         );
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let opts = zip::write::SimpleFileOptions::default();
-        for (name, body) in [
-            ("word/document.xml", document.as_str()),
-            ("word/comments.xml", comments.as_str()),
-        ] {
+        for (name, body) in
+            [("word/document.xml", document.as_str()), ("word/comments.xml", comments.as_str())]
+        {
             writer.start_file(name, opts).unwrap();
             std::io::Write::write_all(&mut writer, body.as_bytes()).unwrap();
         }

@@ -512,9 +512,12 @@ fn append_xlsx_sheet_evidence(
     let sheet = package.required_xml_part(part)?;
     let protected = sheet.first_descendant(MAIN, "sheetProtection").is_some();
     let data_validation_count = sheet.descendants(MAIN, "dataValidation").count() as u32;
-    if let Some(node) = source.nodes.iter_mut().rev().find(|node| {
-        node.locator.kind == SourceNodeKind::Sheet && node.locator.part == part
-    }) {
+    if let Some(node) = source
+        .nodes
+        .iter_mut()
+        .rev()
+        .find(|node| node.locator.kind == SourceNodeKind::Sheet && node.locator.part == part)
+    {
         if let Some(SourceMetadata::Sheet {
             protected: sheet_protected,
             data_validation_count: validation_count,

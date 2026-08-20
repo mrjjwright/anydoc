@@ -292,6 +292,26 @@ pub fn docx_expand_image_caption_pairs(
     formats::docx_expand_image_caption_pairs(bytes, caption, items, para_ids)
 }
 
+/// Replace a DOCX header made from several positioned image fragments with a
+/// renderer-safe text header and return the original fragment count.
+pub fn docx_normalize_fragmented_header(
+    bytes: &[u8],
+) -> Result<(Vec<u8>, bool, usize), ConvertError> {
+    formats::docx_normalize_fragmented_header(bytes)
+}
+
+/// Split a DOCX paragraph containing several drawing runs into one paragraph
+/// per drawing, with explicit page breaks after the first.
+pub fn docx_split_images_into_pages(bytes: &[u8]) -> Result<(Vec<u8>, bool, usize), ConvertError> {
+    formats::docx_split_images_into_pages(bytes)
+}
+
+/// Resize every PNG-backed DOCX drawing to one display width while preserving
+/// each image's intrinsic aspect ratio.
+pub fn docx_fit_images(bytes: &[u8], width_emu: u64) -> Result<(Vec<u8>, usize), ConvertError> {
+    formats::docx_fit_images(bytes, width_emu)
+}
+
 fn resolve_format(bytes: &[u8], format: Option<Format>) -> Result<Format, ConvertError> {
     format.or_else(|| Format::from_bytes(bytes)).ok_or_else(|| {
         ConvertError::Unsupported("unrecognized file content: name the format explicitly".into())

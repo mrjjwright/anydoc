@@ -700,7 +700,10 @@ pub fn xlsx_compare_packages(
 }
 
 #[napi]
-pub fn xlsx_compare_cell_edit_packages(source: Uint8Array, output: Uint8Array) -> Result<XlsxPackageComparison> {
+pub fn xlsx_compare_cell_edit_packages(
+    source: Uint8Array,
+    output: Uint8Array,
+) -> Result<XlsxPackageComparison> {
     anydoc::spreadsheet::xlsx_compare_cell_edit_packages(&source, &output)
         .map(|value| XlsxPackageComparison {
             passed: value.passed,
@@ -1465,6 +1468,54 @@ pub fn docx_expand_image_caption_pairs(
     anydoc::docx_expand_image_caption_pairs(&bytes, &caption.try_into()?, &items, &para_ids)
         .map(Into::into)
         .map_err(native_error)
+}
+
+#[napi(object)]
+pub struct DocxHeaderNormalizationResult {
+    pub bytes: Uint8Array,
+    pub changed: bool,
+    pub image_count: u32,
+}
+
+#[napi(object)]
+pub struct DocxImagePaginationResult {
+    pub bytes: Uint8Array,
+    pub changed: bool,
+    pub image_count: u32,
+}
+
+#[napi(object)]
+pub struct DocxImageFitResult {
+    pub bytes: Uint8Array,
+    pub fitted: u32,
+}
+
+#[napi]
+pub fn docx_normalize_fragmented_header(
+    bytes: Uint8Array,
+) -> Result<DocxHeaderNormalizationResult> {
+    let (bytes, changed, image_count) =
+        anydoc::docx_normalize_fragmented_header(&bytes).map_err(native_error)?;
+    Ok(DocxHeaderNormalizationResult {
+        bytes: bytes.into(),
+        changed,
+        image_count: image_count as u32,
+    })
+}
+
+#[napi]
+pub fn docx_split_images_into_pages(bytes: Uint8Array) -> Result<DocxImagePaginationResult> {
+    let (bytes, changed, image_count) =
+        anydoc::docx_split_images_into_pages(&bytes).map_err(native_error)?;
+    Ok(DocxImagePaginationResult { bytes: bytes.into(), changed, image_count: image_count as u32 })
+}
+
+#[napi]
+pub fn docx_fit_images(bytes: Uint8Array, width_emu: i64) -> Result<DocxImageFitResult> {
+    let width_emu =
+        u64::try_from(width_emu).map_err(|_| Error::from_reason("widthEmu must be positive"))?;
+    let (bytes, fitted) = anydoc::docx_fit_images(&bytes, width_emu).map_err(native_error)?;
+    Ok(DocxImageFitResult { bytes: bytes.into(), fitted: fitted as u32 })
 }
 
 #[napi]
