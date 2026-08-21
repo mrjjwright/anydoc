@@ -2008,6 +2008,7 @@ fn rewrite_paragraph_fragment(
     }
 
     let mut run_properties: Vec<Vec<Event<'static>>> = Vec::new();
+    let mut run_wrappers: Vec<Option<(Event<'static>, Event<'static>)>> = Vec::new();
     let mut kept = Vec::new();
     let mut depth = 0u32;
     let mut index = 0usize;
@@ -2035,6 +2036,62 @@ fn rewrite_paragraph_fragment(
                     index += 1;
                 }
                 run_properties.push(direct_property_events(&run));
+                run_wrappers.push(None);
+                continue;
+            }
+            Event::Start(start)
+                if depth == 1 && start.local_name().as_ref() == b"hyperlink" =>
+            {
+                let wrapper_start = events[index].clone();
+                let mut wrapper_end = None;
+                let mut wrapper_depth = 1u32;
+                index += 1;
+                while wrapper_depth > 0 && index < events.len() {
+                    if let Event::Start(start) = &events[index]
+                        && wrapper_depth == 1
+                        && start.local_name().as_ref() == b"r"
+                    {
+                        run_name = String::from_utf8_lossy(start.name().as_ref()).into_owned();
+                        let mut run = vec![events[index].clone()];
+                        let mut run_depth = 1u32;
+                        index += 1;
+                        while run_depth > 0 && index < events.len() {
+                            if let Event::Start(start) = &events[index]
+                                && start.local_name().as_ref() == b"t"
+                            {
+                                text_name =
+                                    String::from_utf8_lossy(start.name().as_ref()).into_owned();
+                            }
+                            match &events[index] {
+                                Event::Start(_) => run_depth += 1,
+                                Event::End(_) => run_depth -= 1,
+                                _ => {}
+                            }
+                            run.push(events[index].clone());
+                            index += 1;
+                        }
+                        run_properties.push(direct_property_events(&run));
+                        continue;
+                    }
+                    match &events[index] {
+                        Event::Start(_) => wrapper_depth += 1,
+                        Event::End(_) => {
+                            wrapper_depth -= 1;
+                            if wrapper_depth == 0 {
+                                wrapper_end = Some(events[index].clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                let wrapper_end = wrapper_end.ok_or_else(|| {
+                    ConvertError::malformed_part(part, "hyperlink ends before its closing tag")
+                })?;
+                let wrapped_count = run_properties.len() - run_wrappers.len();
+                run_wrappers.extend(
+                    std::iter::repeat_n(Some((wrapper_start, wrapper_end)), wrapped_count),
+                );
                 continue;
             }
             Event::Start(_) => depth += 1,
@@ -2046,6 +2103,7 @@ fn rewrite_paragraph_fragment(
     }
     if run_properties.is_empty() {
         run_properties.push(Vec::new());
+        run_wrappers.push(None);
     }
     let pieces = parse_canonical_runs(marked, run_properties.len())?;
     let mut writer = Writer::new(Vec::new());
@@ -2059,7 +2117,21 @@ fn rewrite_paragraph_fragment(
         let before_paragraph_end =
             matches!(&event, Event::End(end) if depth == 1 && end.local_name().as_ref() == b"p");
         if !inserted && (before_end_properties || before_paragraph_end) {
-            write_run_pieces(&mut writer, &pieces, &run_properties, &run_name, &text_name)?;
+            for piece in &pieces {
+                if let Some((start, _)) = run_wrappers.get(piece.0).and_then(Option::as_ref) {
+                    writer.write_event(start.clone()).map_err(xml_error)?;
+                }
+                write_run_pieces(
+                    &mut writer,
+                    std::slice::from_ref(piece),
+                    &run_properties,
+                    &run_name,
+                    &text_name,
+                )?;
+                if let Some((_, end)) = run_wrappers.get(piece.0).and_then(Option::as_ref) {
+                    writer.write_event(end.clone()).map_err(xml_error)?;
+                }
+            }
             inserted = true;
         }
         match &event {
@@ -2933,6 +3005,39 @@ mod tests {
         let texts: Vec<_> =
             reopened.source.nodes.iter().filter_map(|node| node.text.as_deref()).collect();
         assert_eq!(texts, ["now italic", " now bold "]);
+    }
+
+    #[test]
+    fn marked_paragraph_counts_and_preserves_runs_inside_hyperlinks() {
+        let bytes = package(&[
+            (
+                "word/document.xml",
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>before </w:t></w:r><w:hyperlink r:id="rId5"><w:r><w:rPr><w:color w:val="0563C1"/></w:rPr><w:t>linked</w:t></w:r></w:hyperlink><w:r><w:t> after</w:t></w:r></w:p></w:body></w:document>"#,
+            ),
+            (
+                "word/_rels/document.xml.rels",
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>"#,
+            ),
+        ]);
+        let parsed = to_document_with_source(&bytes, Format::Docx).unwrap();
+        let paragraph = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Paragraph)
+            .unwrap();
+
+        let edited = replace_paragraph_marked(
+            &bytes,
+            &paragraph.locator,
+            "[g0]antes [/g0][g1]enlace[/g1][g2] después[/g2]",
+        )
+        .unwrap();
+
+        let xml = String::from_utf8(part(&edited, "word/document.xml")).unwrap();
+        assert!(xml.contains("<w:hyperlink r:id=\"rId5\">") && xml.contains(">enlace</w:t>"));
+        assert!(xml.contains(">antes </w:t>") && xml.contains("> después</w:t>"));
+        to_document_with_source(&edited, Format::Docx).unwrap();
     }
 
     #[test]
