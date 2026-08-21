@@ -70,6 +70,9 @@ impl ListLevel {
 pub struct OdfStyles<'a> {
     raw: HashMap<String, (&'a Element, Option<String>)>,
     memo: RefCell<HashMap<String, StyleDelta>>,
+    /// One reused buffer for composite `family\0name` lookup keys, so a memo
+    /// hit costs no allocation at all.
+    lookup: RefCell<String>,
     list_styles: HashMap<String, [ListLevel; LIST_LEVELS]>,
     /// `text:outline-style`: heading numbering per outline level.
     outline: Option<[ListLevel; LIST_LEVELS]>,
@@ -80,6 +83,14 @@ pub struct OdfStyles<'a> {
 
 fn key(family: &str, name: &str) -> String {
     format!("{family}\u{0}{name}")
+}
+
+/// The same composite key, written into a caller-owned buffer.
+fn write_key(out: &mut String, family: &str, name: &str) {
+    out.clear();
+    out.push_str(family);
+    out.push('\u{0}');
+    out.push_str(name);
 }
 
 impl<'a> OdfStyles<'a> {
@@ -122,13 +133,15 @@ impl<'a> OdfStyles<'a> {
     /// Cumulative delta of a style through its `parent-style-name` chain,
     /// over the family's `style:default-style` base.
     pub fn delta(&self, family: &str, name: &str) -> Result<StyleDelta, ConvertError> {
-        let id = key(family, name);
-        if let Some(hit) = self.memo.borrow().get(&id) {
+        let mut lookup = self.lookup.borrow_mut();
+        write_key(&mut lookup, family, name);
+        let id: &str = &lookup;
+        if let Some(hit) = self.memo.borrow().get(id) {
             return Ok(*hit);
         }
         let mut chain: Vec<&str> = Vec::new();
         let mut visited: HashSet<&str> = HashSet::new();
-        let mut cursor = self.raw.get_key_value(&id).map(|(k, _)| k.as_str());
+        let mut cursor = self.raw.get_key_value(id).map(|(k, _)| k.as_str());
         while let Some(current) = cursor {
             if !visited.insert(current) {
                 return Err(ConvertError::malformed(format!(
@@ -156,14 +169,18 @@ impl<'a> OdfStyles<'a> {
     /// `parent-style-name`: an automatic style carries the name on the
     /// named style it derives from.
     pub fn block_style(&self, name: &str) -> Option<BlockStyle> {
-        let mut id = key("paragraph", name);
-        let mut visited: HashSet<String> = HashSet::new();
-        while visited.insert(id.clone()) {
-            let (def, parent) = self.raw.get(&id)?;
+        let mut lookup = self.lookup.borrow_mut();
+        write_key(&mut lookup, "paragraph", name);
+        // Every step after the first borrows its key from `raw`, so walking
+        // the chain clones nothing.
+        let mut id: &str = &lookup;
+        let mut visited: HashSet<&str> = HashSet::new();
+        while visited.insert(id) {
+            let (def, parent) = self.raw.get(id)?;
             if let Some(hit) = def.attr(ns::STYLE, "name").and_then(blockstyle::from_style_name) {
                 return Some(hit);
             }
-            id = parent.clone()?;
+            id = parent.as_deref()?;
         }
         None
     }

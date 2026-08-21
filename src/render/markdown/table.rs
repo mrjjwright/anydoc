@@ -55,7 +55,12 @@ pub(crate) fn render_table(table: &Table, rc: &Ctx) -> Option<String> {
         row.truncate(width);
     }
 
-    let mut out = String::new();
+    // The exact output size is known from the cells: every position costs
+    // its text plus `" |"` and a leading `"|"` per row. Reserving it once
+    // keeps a wide grid from recopying tens of megabytes as the buffer grows.
+    let text_bytes: usize = rendered.iter().flat_map(|r| r.iter()).map(|c| c.text.len()).sum();
+    let rows = rendered.len() + 2;
+    let mut out = String::with_capacity(text_bytes + rows * (width * 4 + 2) + width * 3);
     // GFM tables always carry a delimiter row, so a table with no header row
     // of its own renders an empty one above the data.
     let header: Vec<String> = if table.header_rows >= 1 && !rendered.is_empty() {
@@ -63,41 +68,65 @@ pub(crate) fn render_table(table: &Table, rc: &Ctx) -> Option<String> {
     } else {
         vec![String::new(); width]
     };
-    out.push_str(&format_row(header.iter().map(String::as_str)));
+    push_row(&mut out, header.iter().map(String::as_str));
     out.push('\n');
-    out.push_str(&format_row(std::iter::repeat_n("---", width)));
+    push_row(&mut out, std::iter::repeat_n("---", width));
     for row in &rendered {
         out.push('\n');
-        out.push_str(&format_row(row.iter().map(|c| c.text.as_str())));
+        push_row(&mut out, row.iter().map(|c| c.text.as_str()));
     }
     Some(out)
 }
 
-fn format_row<'a>(cells: impl IntoIterator<Item = &'a str>) -> String {
-    let mut s = String::from("|");
+/// Append one pipe-delimited row to `out` — no per-row `String`.
+fn push_row<'a>(out: &mut String, cells: impl IntoIterator<Item = &'a str>) {
+    out.push('|');
     for cell in cells {
-        s.push(' ');
-        s.push_str(cell);
-        s.push_str(" |");
+        out.push(' ');
+        out.push_str(cell);
+        out.push_str(" |");
     }
-    s
 }
 
 /// Flatten arbitrary block content into a single table-cell line.
 pub(crate) fn render_cell(cell: &Cell, rc: &Ctx) -> String {
+    // The overwhelming case — a spreadsheet or CSV cell holding one
+    // paragraph — needs no `Vec`, no join and no reallocation: the rendered
+    // text is the answer, trimmed in place.
+    if let [Block::Paragraph(inlines)] = cell.blocks.as_slice() {
+        let mut text = render_inlines(inlines, InlineContext::TableCell, rc);
+        if !text.contains('\n') {
+            let trimmed = text.trim();
+            if trimmed.len() != text.len() {
+                text = trimmed.to_string();
+            }
+            return text;
+        }
+        return flatten_lines(&text);
+    }
     let mut parts: Vec<String> = Vec::new();
     for block in &cell.blocks {
         cell_block_text(block, rc, &mut parts);
     }
     // A cell's edge whitespace is padding the table's own padding would
     // swallow anyway, and spreadsheets carry it by the thousand.
-    parts
-        .join("<br>")
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join("<br>")
+    match parts.as_slice() {
+        [] => String::new(),
+        [one] if !one.contains('\n') => one.trim().to_string(),
+        _ => flatten_lines(&parts.join("<br>")),
+    }
+}
+
+/// Drop blank lines, trim the rest, and join what is left with `<br>`.
+fn flatten_lines(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            out.push_str("<br>");
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 fn cell_block_text(block: &Block, rc: &Ctx, parts: &mut Vec<String>) {

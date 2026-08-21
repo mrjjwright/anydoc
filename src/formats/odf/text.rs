@@ -169,6 +169,11 @@ fn parse_list(
     let mut current = List { marker: level.marker, start, items: Vec::new() };
     let mut next = start;
     let mut first_item = true;
+    // The ancestor chain plus a slot for this item's own number: one buffer
+    // for the whole list, rewritten per item instead of recloned.
+    let mut chain: Vec<u64> = Vec::with_capacity(ancestors.len() + 1);
+    chain.extend_from_slice(ancestors);
+    chain.push(0);
     let flush = |current: &mut List, out: &mut Vec<Block>, start: u64| {
         let done =
             std::mem::replace(current, List { marker: current.marker, start, items: Vec::new() });
@@ -194,8 +199,7 @@ fn parse_list(
             }
         }
         let number = current.start.saturating_add(current.items.len() as u64);
-        let mut chain = ancestors.to_vec();
-        chain.push(number);
+        *chain.last_mut().expect("the chain always ends in this item's slot") = number;
         let mut item_blocks = Vec::new();
         let mut item_run = StyledRun::default();
         for child in item.child_elems() {

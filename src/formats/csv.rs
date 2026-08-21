@@ -19,11 +19,24 @@ use csv::ReaderBuilder;
 use std::borrow::Cow;
 
 pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
-    Ok(parse_with_source(bytes)?.document)
+    Ok(parse_inner(bytes, Evidence::Skip)?.document)
 }
 
 /// Parse CSV and retain row-and-column cell evidence without workbook-only claims.
 pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertError> {
+    parse_inner(bytes, Evidence::Collect)
+}
+
+/// Whether a parse builds the per-cell source map. A plain conversion throws
+/// that map away, so it never pays for it: a CSV is nothing but cells, and
+/// the evidence node of one cell costs more than the cell itself.
+#[derive(PartialEq)]
+enum Evidence {
+    Collect,
+    Skip,
+}
+
+fn parse_inner(bytes: &[u8], evidence: Evidence) -> Result<DocumentWithSource, ConvertError> {
     let text = decode(bytes);
     let delimiter = sniff_delimiter(&text);
 
@@ -33,33 +46,48 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
         .delimiter(delimiter)
         .from_reader(text.as_bytes());
 
+    let collect = evidence == Evidence::Collect;
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     let mut source = SourceMap::default();
-    source.nodes.push(SourceNode {
-        locator: SourceLocator {
-            format: "csv".into(),
-            part: "csv".into(),
-            kind: SourceNodeKind::Workbook,
-            native_id: None,
-            native_name: None,
-            path: vec![],
-        },
-        text: None,
-        metadata: Some(SourceMetadata::Workbook { format: "csv".into(), capabilities: Vec::new() }),
-    });
-    for (row_index, record) in reader.records().enumerate() {
-        let record = match record {
-            Ok(r) => r,
+    if collect {
+        source.nodes.push(SourceNode {
+            locator: SourceLocator {
+                format: "csv".into(),
+                part: "csv".into(),
+                kind: SourceNodeKind::Workbook,
+                native_id: None,
+                native_name: None,
+                path: vec![],
+            },
+            text: None,
+            metadata: Some(SourceMetadata::Workbook {
+                format: "csv".into(),
+                capabilities: Vec::new(),
+            }),
+        });
+    }
+    // One record buffer for the whole file, and one address buffer for the
+    // whole file: neither reallocates after the first wide row.
+    let mut record = csv::StringRecord::new();
+    let mut address = String::new();
+    let mut row_index: u32 = 0;
+    loop {
+        match reader.read_record(&mut record) {
+            Ok(false) => break,
+            Ok(true) => {}
             Err(e) => {
+                // The skipped record still consumes its row coordinate, so
+                // the rows after it keep the addresses they had.
                 log::warn!("skipping unreadable csv record: {e}");
+                row_index += 1;
                 continue;
             }
-        };
-        let cells: Vec<Cell> = record
-            .iter()
-            .enumerate()
-            .map(|(column_index, field)| {
-                let address = csv_address(row_index as u32, column_index as u32);
+        }
+        let mut cells: Vec<Cell> = Vec::with_capacity(record.len());
+        for (column_index, field) in record.iter().enumerate() {
+            if collect {
+                write_csv_address(&mut address, row_index, column_index as u32);
+                let value = field.to_string();
                 source.nodes.push(SourceNode {
                     locator: SourceLocator {
                         format: "csv".into(),
@@ -67,13 +95,13 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
                         kind: SourceNodeKind::Cell,
                         native_id: Some(address.clone()),
                         native_name: None,
-                        path: vec![row_index as u32, column_index as u32],
+                        path: vec![row_index, column_index as u32],
                     },
-                    text: Some(field.to_string()),
+                    text: Some(value.clone()),
                     metadata: Some(SourceMetadata::Cell(Box::new(SpreadsheetCellSource {
-                        address,
-                        raw_value: field.to_string(),
-                        displayed_value: field.to_string(),
+                        address: address.clone(),
+                        raw_value: value.clone(),
+                        displayed_value: value,
                         value_type: SpreadsheetValueType::String,
                         formula: None,
                         cached_value: None,
@@ -81,10 +109,11 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
                         style: None,
                     }))),
                 });
-                Cell::from_inlines(vec![Inline::plain(clean_text(field))])
-            })
-            .collect();
+            }
+            cells.push(Cell::from_inlines(vec![Inline::plain(clean_text(field))]));
+        }
         rows.push(cells);
+        row_index += 1;
     }
 
     let mut doc = Document::default();
@@ -96,15 +125,33 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
     Ok(DocumentWithSource { document: doc, source })
 }
 
-fn csv_address(row: u32, column: u32) -> String {
+/// Write the A1 address of `(row, column)` into `out`, reusing its buffer.
+/// The letters are produced least significant first into a fixed array, so
+/// no per-cell allocation and no shifting is involved.
+fn write_csv_address(out: &mut String, row: u32, column: u32) {
+    let mut letters = [0u8; 8];
+    let mut len = 0;
     let mut number = column as u64 + 1;
-    let mut letters = String::new();
     while number > 0 {
-        let remainder = ((number - 1) % 26) as u8;
-        letters.insert(0, char::from(b'A' + remainder));
+        letters[len] = b'A' + ((number - 1) % 26) as u8;
+        len += 1;
         number = (number - 1) / 26;
     }
-    format!("{letters}{}", row as u64 + 1)
+    out.clear();
+    for i in (0..len).rev() {
+        out.push(char::from(letters[i]));
+    }
+    let mut digits = [0u8; 12];
+    let mut count = 0;
+    let mut n = row as u64 + 1;
+    while n > 0 {
+        digits[count] = b'0' + (n % 10) as u8;
+        count += 1;
+        n /= 10;
+    }
+    for i in (0..count).rev() {
+        out.push(char::from(digits[i]));
+    }
 }
 
 fn decode(bytes: &[u8]) -> Cow<'_, str> {
@@ -198,6 +245,22 @@ mod tests {
         let long_field = format!("\"{}\"", vec!["line"; 30].join("\n"));
         let text = format!("a;b;c\n{long_field};2;3\nx;y;z\n");
         assert_eq!(sniff_delimiter(&text), b';');
+    }
+
+    #[test]
+    fn addresses_match_a1_notation() {
+        let mut buf = String::new();
+        for (row, column, expected) in [
+            (0u32, 0u32, "A1"),
+            (0, 25, "Z1"),
+            (0, 26, "AA1"),
+            (9, 27, "AB10"),
+            (99_999, 701, "ZZ100000"),
+            (0, 702, "AAA1"),
+        ] {
+            write_csv_address(&mut buf, row, column);
+            assert_eq!(buf, expected, "row {row}, column {column}");
+        }
     }
 
     #[test]
