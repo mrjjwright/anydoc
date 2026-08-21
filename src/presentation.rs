@@ -36,12 +36,9 @@ pub enum PptxChartTextKind {
 
 /// Read every directly stored chart string with a stable native address.
 pub fn pptx_chart_text(bytes: &[u8]) -> Result<Vec<PptxChartText>, ConvertError> {
-    let parts = archive_parts(bytes)?;
+    let parts = archive_read(bytes, |name, _| is_chart_part(name))?.parts;
     let mut output = Vec::new();
-    for (part, bytes) in parts
-        .iter()
-        .filter(|(part, _)| part.starts_with("ppt/charts/chart") && part.ends_with(".xml"))
-    {
+    for (part, bytes) in parts.iter() {
         let xml = std::str::from_utf8(bytes)
             .map_err(|_| ConvertError::malformed_part(part, "chart XML is not UTF-8"))?;
         let mut index = 0u32;
@@ -68,6 +65,10 @@ pub fn pptx_chart_text(bytes: &[u8]) -> Result<Vec<PptxChartText>, ConvertError>
         }
     }
     Ok(output)
+}
+
+fn is_chart_part(name: &str) -> bool {
+    name.starts_with("ppt/charts/chart") && name.ends_with(".xml")
 }
 
 /// Replace one reader-addressed chart string without rewriting unrelated parts.
@@ -167,7 +168,11 @@ pub fn pptx_fill_chart(
             "each series must have one value for every category".into(),
         ));
     }
-    let original = archive_parts(bytes)?;
+    let chart_rels = rels_part_for(&locator.part);
+    let original = archive_read(bytes, |name, _| {
+        name == locator.part || name == chart_rels || name.starts_with("ppt/embeddings/")
+    })?
+    .parts;
     let xml = text_part(&original, &locator.part)?;
     let chart_type = chart_type_of(xml)
         .ok_or_else(|| ConvertError::Unsupported("that chart type cannot be filled".into()))?;
@@ -462,9 +467,10 @@ fn xml_escape(value: &str) -> String {
 /// Validate a PPTX and return its exact original bytes with a per-part ledger.
 pub fn pptx_noop(bytes: &[u8]) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
     to_document_with_source(bytes, Format::Pptx)?;
-    let entries = archive_parts(bytes)?
-        .into_keys()
-        .map(|part| PreservationEntry { part, byte_identical: true, reason: String::new() })
+    let entries = archive_read(bytes, |_, _| false)?
+        .entries
+        .into_iter()
+        .map(|(part, _)| PreservationEntry { part, byte_identical: true, reason: String::new() })
         .collect();
     Ok((bytes.to_vec(), PreservationLedger { entries }))
 }
@@ -497,26 +503,16 @@ pub fn pptx_replace_paragraph_text(
         .collect();
     runs.sort_by_key(|node| node.locator.path.last().copied().unwrap_or(0));
     let pieces = parse_canonical_runs(marked_text, runs.len())?;
-    let original = archive_parts(bytes)?;
+    let original = archive_selected_parts(bytes, &[locator.part.as_str()])?;
     let slide = original
         .get(&locator.part)
         .ok_or_else(|| ConvertError::MissingPart { part: locator.part.clone() })?;
     let changed = rewrite_paragraph(slide, locator, &pieces)?;
-    let output = rewrite_archive(bytes, &locator.part, &changed)?;
-    to_document_with_source(&output, Format::Pptx)?;
-    let reopened = archive_parts(&output)?;
-    let entries = original
-        .iter()
-        .map(|(part, before)| {
-            let identical = reopened.get(part).is_some_and(|after| after == before);
-            PreservationEntry {
-                part: part.clone(),
-                byte_identical: identical,
-                reason: if identical { String::new() } else { "addressed paragraph edit".into() },
-            }
-        })
-        .collect();
-    Ok((output, PreservationLedger { entries }))
+    finish_changes(
+        bytes,
+        BTreeMap::from([(locator.part.clone(), changed)]),
+        "addressed paragraph edit",
+    )
 }
 
 /// Replace all text in one shape text body. Each input string becomes one paragraph.
@@ -626,7 +622,7 @@ pub fn pptx_replace_image(
         ));
     }
     let rels_part = rels_part_for(&locator.part);
-    let parts = archive_parts(bytes)?;
+    let parts = archive_selected_parts(bytes, &[rels_part.as_str()])?;
     let rels = text_part(&parts, &rels_part)?;
     let target = relationship_target(rels, rid, None)?;
     let media = resolve_part(&locator.part, &target)?;
@@ -909,8 +905,20 @@ pub fn pptx_duplicate_slide(
             "the duplicate slide needs an id and positive part number".into(),
         ));
     }
-    let parts = archive_parts(bytes)?;
     let new_part = format!("ppt/slides/slide{new_slide_number}.xml");
+    let source_rels = rels_part_for(&locator.part);
+    let new_rels = rels_part_for(&new_part);
+    let parts = archive_selected_parts(
+        bytes,
+        &[
+            new_part.as_str(),
+            locator.part.as_str(),
+            source_rels.as_str(),
+            "[Content_Types].xml",
+            "ppt/_rels/presentation.xml.rels",
+            "ppt/presentation.xml",
+        ],
+    )?;
     if parts.contains_key(&new_part) {
         return Err(ConvertError::Unsupported(format!("PPTX part already exists: {new_part}")));
     }
@@ -918,8 +926,6 @@ pub fn pptx_duplicate_slide(
         .get(&locator.part)
         .ok_or_else(|| ConvertError::MissingPart { part: locator.part.clone() })?
         .clone();
-    let source_rels = rels_part_for(&locator.part);
-    let new_rels = rels_part_for(&new_part);
     let rels = text_part(&parts, &source_rels)?;
     let copied_rels = remove_relationship_type(rels, NOTES_REL)?;
     let types = text_part(&parts, "[Content_Types].xml")?;
@@ -956,7 +962,7 @@ pub fn pptx_reorder_slide(
     from_position: usize,
     to_position: usize,
 ) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
-    let parts = archive_parts(bytes)?;
+    let parts = archive_selected_parts(bytes, &["ppt/presentation.xml"])?;
     let presentation = text_part(&parts, "ppt/presentation.xml")?;
     let (start, end) = child_tag_range(presentation, "p:sldIdLst")
         .ok_or_else(|| ConvertError::malformed("PPTX presentation has no slide list"))?;
@@ -1001,7 +1007,10 @@ pub fn pptx_remove_slide(
     locator: &SourceLocator,
 ) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
     require_locator(locator, &[SourceNodeKind::Slide])?;
-    let parts = archive_parts(bytes)?;
+    let parts = archive_selected_parts(
+        bytes,
+        &["ppt/_rels/presentation.xml.rels", "ppt/presentation.xml", "[Content_Types].xml"],
+    )?;
     let pres_rels_part = "ppt/_rels/presentation.xml.rels";
     let pres_rels = text_part(&parts, pres_rels_part)?;
     let target = locator.part.strip_prefix("ppt/").unwrap_or(&locator.part);
@@ -1032,32 +1041,37 @@ pub fn pptx_remove_slide(
 pub fn pptx_strip_revision_tracking(
     bytes: &[u8],
 ) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
-    let parts = archive_parts(bytes)?;
     let rels_part = "ppt/_rels/presentation.xml.rels";
-    let mut rels = text_part(&parts, rels_part)?.to_string();
+    let parts = archive_selected_parts(bytes, &[rels_part, "[Content_Types].xml"])?;
+    let source_rels = text_part(&parts, rels_part)?;
+    let type_needle = " Type=\"";
+    let target_needle = " Target=\"";
     let mut removed = Vec::new();
-    for relationship in xml_elements(&rels.clone(), "Relationship")? {
-        let rel_type = attribute_value(relationship, "Type").unwrap_or_default();
+    let mut rels = String::with_capacity(source_rels.len());
+    let mut cursor = 0;
+    for (start, end) in element_ranges(source_rels, "Relationship")? {
+        let relationship = &source_rels[start..end];
+        let rel_type = attribute_by_needle(relationship, type_needle).unwrap_or_default();
         if !rel_type.ends_with("/changesInfo") && !rel_type.ends_with("/revisionInfo") {
             continue;
         }
-        if let Some(target) = attribute_value(relationship, "Target") {
-            removed.push(resolve_part("ppt/presentation.xml", &target)?);
+        if let Some(target) = attribute_by_needle(relationship, target_needle) {
+            removed.push(resolve_part("ppt/presentation.xml", target)?);
         }
-        rels = rels.replacen(relationship, "", 1);
+        rels.push_str(&source_rels[cursor..start]);
+        cursor = end;
     }
     if removed.is_empty() {
         return pptx_noop(bytes);
     }
-    let mut types = text_part(&parts, "[Content_Types].xml")?.to_string();
-    for part in &removed {
-        types = remove_elements_with_attribute(
-            types.as_str(),
-            "Override",
-            "PartName",
-            &format!("/{part}"),
-        )?;
-    }
+    rels.push_str(&source_rels[cursor..]);
+    let declarations: Vec<String> = removed.iter().map(|part| format!("/{part}")).collect();
+    let types = remove_elements_with_attribute_in(
+        text_part(&parts, "[Content_Types].xml")?,
+        "Override",
+        "PartName",
+        &declarations.iter().map(String::as_str).collect(),
+    )?;
     let mut removals = removed.clone();
     removals.extend(removed.iter().map(|part| rels_part_for(part)));
     finish_changes_with_removals(
@@ -1079,79 +1093,149 @@ pub fn pptx_import_slide(
     source_locator: &SourceLocator,
 ) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
     require_locator(source_locator, &[SourceNodeKind::Slide])?;
-    let target = archive_parts(target_bytes)?;
-    let source = archive_parts(source_bytes)?;
-    let source_slide = source
+    let source_rels_part = rels_part_for(&source_locator.part);
+    let heads = archive_selected_parts(
+        source_bytes,
+        &[source_locator.part.as_str(), source_rels_part.as_str()],
+    )?;
+    let source_slide = heads
         .get(&source_locator.part)
         .ok_or_else(|| ConvertError::MissingPart { part: source_locator.part.clone() })?
         .clone();
-    let new_slide_number = next_part_number(&target, "ppt/slides/slide", ".xml");
-    let new_slide_part = format!("ppt/slides/slide{new_slide_number}.xml");
-    let source_rels_part = rels_part_for(&source_locator.part);
-    let new_rels_part = rels_part_for(&new_slide_part);
-    let mut changes = BTreeMap::from([(new_slide_part.clone(), source_slide)]);
 
-    if let Some(source_rels_bytes) = source.get(&source_rels_part) {
-        let mut rels = std::str::from_utf8(source_rels_bytes)
-            .map_err(|_| ConvertError::malformed_part(&source_rels_part, "XML part is not UTF-8"))?
-            .to_string();
-        for relationship in xml_elements(&rels.clone(), "Relationship")? {
-            let rel_type = attribute_value(relationship, "Type").unwrap_or_default();
-            let Some(old_target) = attribute_value(relationship, "Target") else { continue };
-            if rel_type.ends_with("/image") || rel_type.ends_with("/media") {
-                let source_media = resolve_part(&source_locator.part, &old_target)?;
-                let Some(media_bytes) = source.get(&source_media) else { continue };
-                let target_media = target
-                    .iter()
-                    .find(|(part, bytes)| part.starts_with("ppt/media/") && *bytes == media_bytes)
-                    .map(|(part, _)| part.clone())
-                    .unwrap_or_else(|| {
-                        let suffix =
-                            source_media.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("bin");
-                        let number =
-                            next_part_number(&target, "ppt/media/image", &format!(".{suffix}"));
-                        format!("ppt/media/image{number}.{suffix}")
-                    });
-                changes.entry(target_media.clone()).or_insert_with(|| media_bytes.clone());
-                rels = rels.replacen(
-                    &format!("Target=\"{old_target}\""),
-                    &format!("Target=\"../media/{}\"", target_media.rsplit('/').next().unwrap()),
-                    1,
-                );
-            } else if rel_type.ends_with("/notesSlide") {
-                let source_notes = resolve_part(&source_locator.part, &old_target)?;
-                let Some(notes_bytes) = source.get(&source_notes) else { continue };
-                let notes_number = next_part_number(&target, "ppt/notesSlides/notesSlide", ".xml");
-                let new_notes = format!("ppt/notesSlides/notesSlide{notes_number}.xml");
-                changes.insert(new_notes.clone(), notes_bytes.clone());
-                let source_notes_rels = rels_part_for(&source_notes);
-                if let Some(notes_rels) = source.get(&source_notes_rels) {
-                    let notes_rels = std::str::from_utf8(notes_rels)
-                        .map_err(|_| {
-                            ConvertError::malformed_part(
-                                &source_notes_rels,
-                                "XML part is not UTF-8",
-                            )
-                        })?
-                        .replace(
-                            &format!(
-                                "../slides/{}",
-                                source_locator.part.rsplit('/').next().unwrap()
-                            ),
-                            &format!("../slides/slide{new_slide_number}.xml"),
-                        );
-                    changes.insert(rels_part_for(&new_notes), notes_rels.into_bytes());
-                }
-                rels = rels.replacen(
-                    &format!("Target=\"{old_target}\""),
-                    &format!("Target=\"../notesSlides/notesSlide{notes_number}.xml\""),
-                    1,
-                );
+    // What the source slide relates to, addressed by where its relationship
+    // part states the target, so the rewritten part is built in one pass.
+    let source_rels = match heads.get(&source_rels_part) {
+        Some(bytes) => Some(std::str::from_utf8(bytes).map_err(|_| {
+            ConvertError::malformed_part(&source_rels_part, "XML part is not UTF-8")
+        })?),
+        None => None,
+    };
+    let mut media_links: Vec<(usize, usize, String)> = Vec::new();
+    let mut notes_links: Vec<(usize, usize, String)> = Vec::new();
+    if let Some(rels) = source_rels {
+        let type_needle = " Type=\"";
+        let target_needle = " Target=\"";
+        for (start, end) in element_ranges(rels, "Relationship")? {
+            let relationship = &rels[start..end];
+            let rel_type = attribute_by_needle(relationship, type_needle).unwrap_or_default();
+            let image = rel_type.ends_with("/image") || rel_type.ends_with("/media");
+            if !image && !rel_type.ends_with("/notesSlide") {
+                continue;
             }
+            let Some(at) = relationship.find(target_needle) else { continue };
+            let value_start = start + at + target_needle.len();
+            let Some(length) = rels[value_start..].find('"') else { continue };
+            let part =
+                resolve_part(&source_locator.part, &rels[value_start..value_start + length])?;
+            let link = (value_start, value_start + length, part);
+            if image { media_links.push(link) } else { notes_links.push(link) }
         }
-        changes.insert(new_rels_part, rels.into_bytes());
     }
 
+    // Second source pass: inflate only the parts those relationships name.
+    let notes_rels_parts: Vec<String> =
+        notes_links.iter().map(|(_, _, part)| rels_part_for(part)).collect();
+    let mut wanted: Vec<&str> =
+        media_links.iter().chain(notes_links.iter()).map(|(_, _, part)| part.as_str()).collect();
+    wanted.extend(notes_rels_parts.iter().map(String::as_str));
+    let carried = archive_selected_parts(source_bytes, &wanted)?;
+
+    // Target pass: the package lists, plus only the media that could match an
+    // imported image byte for byte, which is media of exactly its length.
+    let imported_lengths: std::collections::HashSet<u64> = media_links
+        .iter()
+        .filter_map(|(_, _, part)| carried.get(part))
+        .map(|bytes| bytes.len() as u64)
+        .collect();
+    let target = archive_read(target_bytes, |name, size| {
+        name == "ppt/presentation.xml"
+            || name == "ppt/_rels/presentation.xml.rels"
+            || name == "[Content_Types].xml"
+            || (name.starts_with("ppt/media/") && imported_lengths.contains(&size))
+    })?;
+    let mut media_index: std::collections::HashMap<(usize, u64), &str> =
+        std::collections::HashMap::new();
+    for (name, bytes) in &target.parts {
+        if name.starts_with("ppt/media/") {
+            media_index.entry((bytes.len(), content_hash(bytes))).or_insert(name.as_str());
+        }
+    }
+
+    let new_slide_number = next_number(&target.entries, "ppt/slides/slide", ".xml");
+    let new_slide_part = format!("ppt/slides/slide{new_slide_number}.xml");
+    let mut next_notes = next_number(&target.entries, "ppt/notesSlides/notesSlide", ".xml");
+    let mut next_media: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut imported_media: std::collections::HashMap<(usize, u64), String> =
+        std::collections::HashMap::new();
+    let mut changes = BTreeMap::from([(new_slide_part.clone(), source_slide)]);
+    let mut retargets: Vec<(usize, usize, String)> = Vec::new();
+
+    for (start, end, source_media) in &media_links {
+        let Some(media_bytes) = carried.get(source_media) else { continue };
+        let key = (media_bytes.len(), content_hash(media_bytes));
+        let existing = media_index
+            .get(&key)
+            .filter(|part| target.parts.get(**part).is_some_and(|bytes| bytes == media_bytes))
+            .map(|part| part.to_string())
+            .or_else(|| imported_media.get(&key).cloned());
+        let target_media = match existing {
+            Some(part) => part,
+            None => {
+                let suffix =
+                    source_media.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("bin").to_string();
+                let number = next_media.entry(suffix.clone()).or_insert_with(|| {
+                    next_number(&target.entries, "ppt/media/image", &format!(".{suffix}"))
+                });
+                let part = format!("ppt/media/image{number}.{suffix}");
+                *number += 1;
+                imported_media.insert(key, part.clone());
+                part
+            }
+        };
+        changes.entry(target_media.clone()).or_insert_with(|| media_bytes.clone());
+        retargets.push((
+            *start,
+            *end,
+            format!("../media/{}", target_media.rsplit('/').next().unwrap()),
+        ));
+    }
+
+    for (start, end, source_notes) in &notes_links {
+        let Some(notes_bytes) = carried.get(source_notes) else { continue };
+        let notes_number = next_notes;
+        next_notes += 1;
+        let new_notes = format!("ppt/notesSlides/notesSlide{notes_number}.xml");
+        changes.insert(new_notes.clone(), notes_bytes.clone());
+        let source_notes_rels = rels_part_for(source_notes);
+        if let Some(notes_rels) = carried.get(&source_notes_rels) {
+            let notes_rels = std::str::from_utf8(notes_rels)
+                .map_err(|_| {
+                    ConvertError::malformed_part(&source_notes_rels, "XML part is not UTF-8")
+                })?
+                .replace(
+                    &format!("../slides/{}", source_locator.part.rsplit('/').next().unwrap()),
+                    &format!("../slides/slide{new_slide_number}.xml"),
+                );
+            changes.insert(rels_part_for(&new_notes), notes_rels.into_bytes());
+        }
+        retargets.push((*start, *end, format!("../notesSlides/notesSlide{notes_number}.xml")));
+    }
+
+    if let Some(rels) = source_rels {
+        retargets.sort_by_key(|(start, _, _)| *start);
+        let mut rebuilt = String::with_capacity(rels.len());
+        let mut cursor = 0;
+        for (start, end, value) in &retargets {
+            rebuilt.push_str(&rels[cursor..*start]);
+            rebuilt.push_str(value);
+            cursor = *end;
+        }
+        rebuilt.push_str(&rels[cursor..]);
+        changes.insert(rels_part_for(&new_slide_part), rebuilt.into_bytes());
+    }
+
+    let target = target.parts;
     let pres_rels_part = "ppt/_rels/presentation.xml.rels";
     let pres_rels = text_part(&target, pres_rels_part)?;
     let rid = first_free_rid(pres_rels);
@@ -1199,13 +1283,27 @@ pub fn pptx_import_slide(
     finish_changes(target_bytes, changes, "cross-package slide import")
 }
 
-fn next_part_number(parts: &BTreeMap<String, Vec<u8>>, prefix: &str, suffix: &str) -> u32 {
-    parts
-        .keys()
-        .filter_map(|part| part.strip_prefix(prefix)?.strip_suffix(suffix)?.parse::<u32>().ok())
+/// The first unused number in a `prefix{n}suffix` family, from one scan of the
+/// package directory.
+fn next_number(entries: &[(String, u64)], prefix: &str, suffix: &str) -> u32 {
+    entries
+        .iter()
+        .filter_map(|(part, _)| {
+            part.strip_prefix(prefix)?.strip_suffix(suffix)?.parse::<u32>().ok()
+        })
         .max()
         .unwrap_or(0)
         + 1
+}
+
+/// FNV-1a over a part's bytes, used to find an identical media part in one lookup.
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 /// Rename slide and notes parts contiguously in presentation order.
@@ -1340,7 +1438,7 @@ fn edit_locator_part<F>(
 where
     F: FnOnce(&str) -> Result<String, ConvertError>,
 {
-    let parts = archive_parts(bytes)?;
+    let parts = archive_selected_parts(bytes, &[locator.part.as_str()])?;
     let xml = text_part(&parts, &locator.part)?;
     let changed = edit(xml)?;
     finish_changes(bytes, BTreeMap::from([(locator.part.clone(), changed.into_bytes())]), reason)
@@ -1369,38 +1467,26 @@ fn finish_changes(
     changes: BTreeMap<String, Vec<u8>>,
     reason: &str,
 ) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
-    let original = archive_parts(bytes)?;
-    let output = rewrite_archive_changes(bytes, &changes)?;
-    to_document_with_source(&output, Format::Pptx)?;
-    let reopened = archive_parts(&output)?;
-    let entries = reopened
-        .iter()
-        .map(|(part, after)| {
-            let identical = original.get(part).is_some_and(|before| before == after);
-            PreservationEntry {
-                part: part.clone(),
-                byte_identical: identical,
-                reason: if identical { String::new() } else { reason.into() },
-            }
-        })
-        .collect();
-    Ok((output, PreservationLedger { entries }))
+    finish_changes_with_removals(bytes, changes, &[], reason)
 }
 
+/// Commit one change set and derive the ledger from it.
+///
+/// The ledger states, per output part, whether its bytes survived the edit. That
+/// is exactly what the rewrite already knows: an untouched part is copied raw,
+/// so only the parts in the change set can move.
 fn finish_changes_with_removals(
     bytes: &[u8],
     changes: BTreeMap<String, Vec<u8>>,
     removals: &[String],
     reason: &str,
 ) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
-    let original = archive_parts(bytes)?;
-    let output = rewrite_archive_mutations(bytes, &changes, removals)?;
-    to_document_with_source(&output, Format::Pptx)?;
-    let reopened = archive_parts(&output)?;
-    let mut entries: Vec<_> = reopened
+    let (output, rewrite) = rewrite_archive_raw(bytes, &changes, removals)?;
+    let mut entries: Vec<_> = rewrite
+        .parts
         .iter()
-        .map(|(part, after)| {
-            let identical = original.get(part).is_some_and(|before| before == after);
+        .map(|part| {
+            let identical = !rewrite.changed.contains(part);
             PreservationEntry {
                 part: part.clone(),
                 byte_identical: identical,
@@ -1408,8 +1494,10 @@ fn finish_changes_with_removals(
             }
         })
         .collect();
-    entries.extend(removals.iter().filter(|part| original.contains_key(*part)).map(|part| {
-        PreservationEntry { part: part.clone(), byte_identical: false, reason: reason.into() }
+    entries.extend(rewrite.removed.iter().map(|part| PreservationEntry {
+        part: part.clone(),
+        byte_identical: false,
+        reason: reason.into(),
     }));
     Ok((output, PreservationLedger { entries }))
 }
@@ -1521,6 +1609,11 @@ fn text_body_range(shape: &str, locator: &SourceLocator) -> Result<(usize, usize
 }
 
 fn xml_elements<'a>(xml: &'a str, tag: &str) -> Result<Vec<&'a str>, ConvertError> {
+    Ok(element_ranges(xml, tag)?.into_iter().map(|(start, end)| &xml[start..end]).collect())
+}
+
+/// Byte ranges of every `tag` element, so a caller can rewrite them in one pass.
+fn element_ranges(xml: &str, tag: &str) -> Result<Vec<(usize, usize)>, ConvertError> {
     let mut elements = Vec::new();
     let mut cursor = 0;
     let opening = format!("<{tag}");
@@ -1544,7 +1637,7 @@ fn xml_elements<'a>(xml: &'a str, tag: &str) -> Result<Vec<&'a str>, ConvertErro
                 .map(|value| start + value + closing.len())
                 .ok_or_else(|| ConvertError::malformed(format!("unclosed {tag}")))?
         };
-        elements.push(&xml[start..end]);
+        elements.push((start, end));
         cursor = end;
     }
     Ok(elements)
@@ -1586,10 +1679,14 @@ fn replace_range(source: &str, start: usize, end: usize, replacement: &str) -> S
 }
 
 fn attribute_value(tag: &str, attribute: &str) -> Option<String> {
-    let needle = format!(" {attribute}=\"");
-    let start = tag.find(&needle)? + needle.len();
+    attribute_by_needle(tag, &format!(" {attribute}=\"")).map(str::to_string)
+}
+
+/// Read an attribute with a needle the caller built once, for loops over elements.
+fn attribute_by_needle<'a>(tag: &'a str, needle: &str) -> Option<&'a str> {
+    let start = tag.find(needle)? + needle.len();
     let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].into())
+    Some(&tag[start..end])
 }
 
 fn set_attribute(tag: &str, attribute: &str, value: Option<&str>) -> String {
@@ -1776,25 +1873,49 @@ fn remove_elements_with_attribute(
     attribute: &str,
     value: &str,
 ) -> Result<String, ConvertError> {
-    let mut output = xml.to_string();
-    while let Some(element) = xml_elements(&output, tag)?
-        .into_iter()
-        .find(|element| attribute_value(element, attribute).as_deref() == Some(value))
-        .map(str::to_string)
-    {
-        output = output.replacen(&element, "", 1);
+    remove_elements_with_attribute_in(xml, tag, attribute, &std::iter::once(value).collect())
+}
+
+/// Remove every `tag` element whose `attribute` names one of `values`, in one pass.
+fn remove_elements_with_attribute_in(
+    xml: &str,
+    tag: &str,
+    attribute: &str,
+    values: &std::collections::HashSet<&str>,
+) -> Result<String, ConvertError> {
+    let needle = format!(" {attribute}=\"");
+    let mut output = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    for (start, end) in element_ranges(xml, tag)? {
+        if !attribute_by_needle(&xml[start..end], &needle).is_some_and(|v| values.contains(v)) {
+            continue;
+        }
+        output.push_str(&xml[cursor..start]);
+        cursor = end;
     }
+    output.push_str(&xml[cursor..]);
     Ok(output)
 }
 
 fn first_free_rid(rels: &str) -> String {
-    for index in 1..100_000 {
-        let rid = format!("rId{index}");
-        if !rels.contains(&format!("Id=\"{rid}\"")) {
-            return rid;
+    let needle = "Id=\"rId";
+    let mut used = std::collections::HashSet::new();
+    let mut cursor = 0;
+    while let Some(at) = rels[cursor..].find(needle) {
+        let start = cursor + at + needle.len();
+        let digits = rels[start..].bytes().take_while(|byte| byte.is_ascii_digit()).count();
+        if rels[start + digits..].starts_with('"')
+            && let Ok(value) = rels[start..start + digits].parse::<u32>()
+        {
+            used.insert(value);
         }
+        cursor = start + digits;
     }
-    unreachable!()
+    let mut candidate = 1u32;
+    while used.contains(&candidate) {
+        candidate += 1;
+    }
+    format!("rId{candidate}")
 }
 
 fn rewrite_paragraph(
@@ -1956,107 +2077,128 @@ fn write_run_with_text(
 }
 
 pub(crate) fn archive_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ConvertError> {
+    Ok(archive_read(bytes, |_, _| true)?.parts)
+}
+
+/// Every package entry, plus the inflated bytes of the wanted ones.
+struct ArchiveRead {
+    /// Name and uncompressed length of every entry, read from the directory.
+    entries: Vec<(String, u64)>,
+    /// Only the parts the caller asked for.
+    parts: BTreeMap<String, Vec<u8>>,
+}
+
+/// Read one archive once. `want` decides, from an entry's name and uncompressed
+/// length, whether that entry is inflated; every other entry costs only its
+/// directory record.
+fn archive_read<F>(bytes: &[u8], mut want: F) -> Result<ArchiveRead, ConvertError>
+where
+    F: FnMut(&str, u64) -> bool,
+{
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| {
         ConvertError::malformed(format!("not a readable PPTX archive: {error}"))
     })?;
+    let mut entries = Vec::with_capacity(archive.len());
     let mut parts = BTreeMap::new();
     for index in 0..archive.len() {
-        let mut file = archive.by_index(index).map_err(zip_error)?;
-        if file.is_dir() {
-            continue;
+        let (name, size) = {
+            let file = archive.by_index_raw(index).map_err(zip_error)?;
+            if file.is_dir() {
+                continue;
+            }
+            (file.name().to_string(), file.size())
+        };
+        if want(&name, size) {
+            let mut part = Vec::with_capacity(size as usize);
+            archive.by_index(index).map_err(zip_error)?.read_to_end(&mut part)?;
+            parts.insert(name.clone(), part);
         }
-        let mut part = Vec::new();
-        file.read_to_end(&mut part)?;
-        parts.insert(file.name().to_string(), part);
+        entries.push((name, size));
     }
-    Ok(parts)
+    entries.sort();
+    Ok(ArchiveRead { entries, parts })
 }
 
-fn rewrite_archive(
+/// Inflate only the named parts. Absent names are simply missing from the result.
+fn archive_selected_parts(
     bytes: &[u8],
-    target: &str,
-    replacement: &[u8],
-) -> Result<Vec<u8>, ConvertError> {
-    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
-    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for index in 0..input.len() {
-        let mut file = input.by_index(index).map_err(zip_error)?;
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(file.compression())
-            .last_modified_time(file.last_modified().unwrap_or_default());
-        output.start_file(file.name(), options).map_err(zip_error)?;
-        if file.name() == target {
-            output.write_all(replacement)?;
-        } else {
-            std::io::copy(&mut file, &mut output)?;
-        }
-    }
-    Ok(output.finish().map_err(zip_error)?.into_inner())
+    wanted: &[&str],
+) -> Result<BTreeMap<String, Vec<u8>>, ConvertError> {
+    let wanted: std::collections::BTreeSet<&str> = wanted.iter().copied().collect();
+    Ok(archive_read(bytes, |name, _| wanted.contains(name))?.parts)
 }
 
-fn rewrite_archive_changes(
-    bytes: &[u8],
-    changes: &BTreeMap<String, Vec<u8>>,
-) -> Result<Vec<u8>, ConvertError> {
-    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
-    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let mut written = std::collections::BTreeSet::new();
-    for index in 0..input.len() {
-        let mut file = input.by_index(index).map_err(zip_error)?;
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(file.compression())
-            .last_modified_time(file.last_modified().unwrap_or_default());
-        output.start_file(file.name(), options).map_err(zip_error)?;
-        if let Some(replacement) = changes.get(file.name()) {
-            output.write_all(replacement)?;
-            written.insert(file.name().to_string());
-        } else {
-            std::io::copy(&mut file, &mut output)?;
-        }
-    }
-    for (part, replacement) in changes {
-        if written.contains(part) {
-            continue;
-        }
-        output.start_file(part, zip::write::SimpleFileOptions::default()).map_err(zip_error)?;
-        output.write_all(replacement)?;
-    }
-    Ok(output.finish().map_err(zip_error)?.into_inner())
+/// What one raw rewrite did, which is the whole evidence a ledger needs.
+struct ArchiveRewrite {
+    /// Every part the output package holds.
+    parts: std::collections::BTreeSet<String>,
+    /// Output parts whose bytes differ from the input's.
+    changed: std::collections::BTreeSet<String>,
+    /// Requested removals that the input actually held, in request order.
+    removed: Vec<String>,
 }
 
-fn rewrite_archive_mutations(
+/// Apply changes and removals, copying every untouched entry's stored bytes
+/// without inflating or re-deflating them. Only changed parts are inflated, and
+/// only to record whether their bytes really moved.
+fn rewrite_archive_raw(
     bytes: &[u8],
     changes: &BTreeMap<String, Vec<u8>>,
     removals: &[String],
-) -> Result<Vec<u8>, ConvertError> {
-    let removals: std::collections::BTreeSet<&str> = removals.iter().map(String::as_str).collect();
+) -> Result<(Vec<u8>, ArchiveRewrite), ConvertError> {
+    let dropped: std::collections::BTreeSet<&str> = removals.iter().map(String::as_str).collect();
     let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
     let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let mut written = std::collections::BTreeSet::new();
+    let mut parts = std::collections::BTreeSet::new();
+    let mut changed = std::collections::BTreeSet::new();
+    let mut removed = std::collections::BTreeSet::new();
     for index in 0..input.len() {
-        let mut file = input.by_index(index).map_err(zip_error)?;
-        if removals.contains(file.name()) {
-            continue;
-        }
+        let file = input.by_index_raw(index).map_err(zip_error)?;
+        let name = file.name().to_string();
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(file.compression())
             .last_modified_time(file.last_modified().unwrap_or_default());
-        output.start_file(file.name(), options).map_err(zip_error)?;
-        if let Some(replacement) = changes.get(file.name()) {
-            output.write_all(replacement)?;
-            written.insert(file.name().to_string());
-        } else {
-            std::io::copy(&mut file, &mut output)?;
-        }
-    }
-    for (part, replacement) in changes {
-        if written.contains(part) || removals.contains(part.as_str()) {
+        if file.is_dir() {
+            drop(file);
+            output.add_directory(name, options).map_err(zip_error)?;
             continue;
         }
-        output.start_file(part, zip::write::SimpleFileOptions::default()).map_err(zip_error)?;
-        output.write_all(replacement)?;
+        if dropped.contains(name.as_str()) {
+            drop(file);
+            removed.insert(name);
+            continue;
+        }
+        match changes.get(&name) {
+            Some(replacement) => {
+                drop(file);
+                let mut before = Vec::new();
+                input.by_index(index).map_err(zip_error)?.read_to_end(&mut before)?;
+                if &before != replacement {
+                    changed.insert(name.clone());
+                }
+                output.start_file(name.as_str(), options).map_err(zip_error)?;
+                output.write_all(replacement)?;
+            }
+            None => output.raw_copy_file(file).map_err(zip_error)?,
+        }
+        parts.insert(name);
     }
-    Ok(output.finish().map_err(zip_error)?.into_inner())
+    for (part, replacement) in changes {
+        if parts.contains(part) || dropped.contains(part.as_str()) {
+            continue;
+        }
+        output
+            .start_file(part.as_str(), zip::write::SimpleFileOptions::default())
+            .map_err(zip_error)?;
+        output.write_all(replacement)?;
+        parts.insert(part.clone());
+        changed.insert(part.clone());
+    }
+    let removed = removals.iter().filter(|part| removed.contains(*part)).cloned().collect();
+    Ok((
+        output.finish().map_err(zip_error)?.into_inner(),
+        ArchiveRewrite { parts, changed, removed },
+    ))
 }
 
 fn write_archive_parts(parts: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, ConvertError> {
@@ -2101,6 +2243,18 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    /// Commit a change set the way every edit does, for building test packages.
+    fn with_changes_result(
+        bytes: &[u8],
+        changes: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Vec<u8>, ConvertError> {
+        Ok(rewrite_archive_raw(bytes, changes, &[])?.0)
+    }
+
+    fn with_changes(bytes: &[u8], changes: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+        with_changes_result(bytes, changes).unwrap()
+    }
+
     fn paragraph(bytes: &[u8]) -> SourceLocator {
         to_document_with_source(bytes, Format::Pptx)
             .unwrap()
@@ -2124,7 +2278,10 @@ mod tests {
     }
 
     fn with_slide(bytes: &[u8], slide: &str) -> Vec<u8> {
-        rewrite_archive(bytes, "ppt/slides/slide1.xml", slide.as_bytes()).unwrap()
+        with_changes(
+            bytes,
+            &BTreeMap::from([("ppt/slides/slide1.xml".into(), slide.as_bytes().to_vec())]),
+        )
     }
 
     #[test]
@@ -2423,7 +2580,7 @@ mod tests {
         let rels = insert_before_end(rels, "Relationships", rel).unwrap();
         let types = text_part(&parts, "[Content_Types].xml").unwrap();
         let types = insert_before_end(types, "Types", r#"<Override PartName="/ppt/revisionInfo/revisionInfo1.xml" ContentType="application/xml"/>"#).unwrap();
-        let bytes = rewrite_archive_changes(
+        let bytes = with_changes_result(
             &bytes,
             &BTreeMap::from([
                 ("ppt/_rels/presentation.xml.rels".into(), rels.into_bytes()),
@@ -2519,7 +2676,7 @@ mod tests {
 
     #[test]
     fn chart_text_has_native_addresses_and_targeted_cache_writes() {
-        let bytes = rewrite_archive_changes(&fixture(), &BTreeMap::from([(
+        let bytes = with_changes_result(&fixture(), &BTreeMap::from([(
             "ppt/charts/chart1.xml".into(),
             br#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Revenue</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:ser><c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>North</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:strCache><c:pt idx="0"><c:v>Q1</c:v></c:pt></c:strCache></c:strRef></c:cat></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#.to_vec(),
         )])).unwrap();
@@ -2547,7 +2704,7 @@ mod tests {
 
     #[test]
     fn fill_chart_updates_cache_and_keeps_type_and_style() {
-        let bytes = rewrite_archive_changes(&fixture(), &BTreeMap::from([
+        let bytes = with_changes_result(&fixture(), &BTreeMap::from([
             (
                 "ppt/slides/slide1.xml".into(),
                 br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><p:cSld><p:spTree><p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="40" name="Conversion factors"/></p:nvGraphicFramePr><a:graphic><a:graphicData><c:chart r:id="rId9"/></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#.to_vec(),

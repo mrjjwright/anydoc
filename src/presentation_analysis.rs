@@ -155,32 +155,48 @@ fn fnv(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn relationship_targets(
+/// One relationship of a part, as the analysis needs it.
+struct Relationship {
+    kind: String,
+    id: String,
+    /// Package path for an internal target, raw URL for an external one.
+    target: String,
+    external: bool,
+}
+
+/// Every relationship of `part`, from one parse of its relationship part.
+fn relationships(
     parts: &BTreeMap<String, Vec<u8>>,
     part: &str,
-    suffix: &str,
-) -> Result<Vec<(String, String)>, ConvertError> {
+) -> Result<Vec<Relationship>, ConvertError> {
     let Some(rels_bytes) = parts.get(&rels_part_for(part)) else { return Ok(Vec::new()) };
     let root = parse_xml(rels_bytes)?;
-    let mut targets = root
+    Ok(root
         .descendants_any("Relationship")
-        .filter(|rel| rel.attr_any("Type").is_some_and(|value| value.ends_with(suffix)))
         .filter_map(|rel| {
+            let kind = rel.attr_any("Type")?;
             let id = rel.attr_any("Id")?;
             let target = rel.attr_any("Target")?;
-            if rel
+            let external = rel
                 .attr_any("TargetMode")
-                .is_some_and(|value| value.eq_ignore_ascii_case("external"))
-            {
-                return suffix
-                    .ends_with("/hyperlink")
-                    .then(|| (id.to_string(), target.to_string()));
-            }
-            path::resolve(part, target).ok().map(|target| (id.to_string(), target.path))
+                .is_some_and(|value| value.eq_ignore_ascii_case("external"));
+            let target =
+                if external { target.to_string() } else { path::resolve(part, target).ok()?.path };
+            Some(Relationship { kind: kind.to_string(), id: id.to_string(), target, external })
         })
-        .collect::<Vec<_>>();
+        .collect())
+}
+
+/// The `(id, target)` pairs of one relationship type, sorted as before.
+fn targets_of(rels: &[Relationship], suffix: &str) -> Vec<(String, String)> {
+    let mut targets: Vec<(String, String)> = rels
+        .iter()
+        .filter(|rel| rel.kind.ends_with(suffix))
+        .filter(|rel| !rel.external || suffix.ends_with("/hyperlink"))
+        .map(|rel| (rel.id.clone(), rel.target.clone()))
+        .collect();
     targets.sort();
-    Ok(targets)
+    targets
 }
 
 fn slide_locators(bytes: &[u8]) -> Result<Vec<SourceLocator>, ConvertError> {
@@ -193,26 +209,32 @@ fn slide_locators(bytes: &[u8]) -> Result<Vec<SourceLocator>, ConvertError> {
         .collect())
 }
 
-fn notes_text(parts: &BTreeMap<String, Vec<u8>>, slide_part: &str) -> Result<String, ConvertError> {
-    let target = relationship_targets(parts, slide_part, "/notesSlide")?.into_iter().next();
+fn notes_text(
+    parts: &BTreeMap<String, Vec<u8>>,
+    rels: &[Relationship],
+) -> Result<String, ConvertError> {
+    let target = targets_of(rels, "/notesSlide").into_iter().next();
     match target.and_then(|(_, part)| parts.get(&part)) {
         Some(bytes) => Ok(all_text(&parse_xml(bytes)?)),
         None => Ok(String::new()),
     }
 }
 
+/// Measure one slide, returning the parsed slide tree alongside the snapshot so
+/// no caller has to parse the same slide twice.
 fn snapshot(
     parts: &BTreeMap<String, Vec<u8>>,
     locator: SourceLocator,
     slide_number: u32,
-) -> Result<PptxSlideSnapshot, ConvertError> {
+) -> Result<(PptxSlideSnapshot, Element), ConvertError> {
     let bytes = parts
         .get(&locator.part)
         .ok_or_else(|| ConvertError::MissingPart { part: locator.part.clone() })?;
     let root = parse_xml(bytes)?;
-    let hyperlinks = relationship_targets(parts, &locator.part, "/hyperlink")?;
-    let images = relationship_targets(parts, &locator.part, "/image")?;
-    let charts = relationship_targets(parts, &locator.part, "/chart")?;
+    let rels = relationships(parts, &locator.part)?;
+    let hyperlinks = targets_of(&rels, "/hyperlink");
+    let images = targets_of(&rels, "/image");
+    let charts = targets_of(&rels, "/chart");
     let image_fingerprints = images
         .iter()
         .filter_map(|(_, part)| parts.get(part).map(|bytes| format!("{part}:{}", fnv(bytes))))
@@ -228,8 +250,8 @@ fn snapshot(
         .collect();
     let video_count = count(&root, "videoFile") + count(&root, "video");
     let audio_count = count(&root, "audioFile") + count(&root, "audio");
-    let notes = notes_text(parts, &locator.part)?;
-    Ok(PptxSlideSnapshot {
+    let notes = notes_text(parts, &rels)?;
+    let snapshot = PptxSlideSnapshot {
         slide_number,
         locator,
         text: all_text(&root),
@@ -257,16 +279,25 @@ fn snapshot(
         image_fingerprints,
         chart_fingerprints,
         table_fingerprints,
-    })
+    };
+    Ok((snapshot, root))
+}
+
+/// Snapshot every slide from parts the caller already inflated.
+fn snapshots_in(
+    bytes: &[u8],
+    parts: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<(PptxSlideSnapshot, Element)>, ConvertError> {
+    slide_locators(bytes)?
+        .into_iter()
+        .enumerate()
+        .map(|(index, locator)| snapshot(parts, locator, index as u32 + 1))
+        .collect()
 }
 
 fn snapshots(bytes: &[u8]) -> Result<Vec<PptxSlideSnapshot>, ConvertError> {
     let parts = archive_parts(bytes)?;
-    slide_locators(bytes)?
-        .into_iter()
-        .enumerate()
-        .map(|(index, locator)| snapshot(&parts, locator, index as u32 + 1))
-        .collect()
+    Ok(snapshots_in(bytes, &parts)?.into_iter().map(|(snapshot, _)| snapshot).collect())
 }
 
 /// Compute the production measurements used by Glinda's PowerPoint inspection job.
@@ -291,8 +322,7 @@ pub fn pptx_production_metrics(
         .unwrap_or(0);
     let mut fonts = Vec::new();
     let mut slides = Vec::new();
-    for snap in snapshots(bytes)? {
-        let root = parse_xml(parts.get(&snap.locator.part).unwrap())?;
+    for (snap, root) in snapshots_in(bytes, &parts)? {
         fonts.extend(
             root.descendants_any("latin")
                 .filter_map(|font| font.attr_any("typeface"))
@@ -319,7 +349,7 @@ pub fn pptx_production_metrics(
         let dense = word_count >= 120 || snap.text_box_count >= 10 || small > 0;
         slides.push(PptxSlideProductionMetrics {
             slide_number: snap.slide_number,
-            locator: snap.locator.clone(),
+            locator: snap.locator,
             hidden,
             word_count,
             notes_word_count: count_words(&snap.notes),
@@ -339,7 +369,6 @@ pub fn pptx_production_metrics(
     }
     fonts.sort_by_key(|font| font.to_lowercase());
     fonts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let non_theme_fonts = fonts.clone();
     let sum = |f: fn(&PptxSlideProductionMetrics) -> u32| slides.iter().map(f).sum();
     let slide_words = sum(|s| s.word_count);
     let notes_words = sum(|s| s.notes_word_count);
@@ -357,8 +386,9 @@ pub fn pptx_production_metrics(
         table_count: sum(|s| s.table_count),
         chart_count: sum(|s| s.chart_count),
         image_count: sum(|s| s.image_count),
+        // Both fields state the same list; only one of them can own it.
+        non_theme_fonts: fonts.clone(),
         unique_fonts: fonts,
-        non_theme_fonts,
         animations_present: animations,
         hyperlink_count: hyperlinks,
         interactive_present: hyperlinks > 0 || animations || media > 0,
