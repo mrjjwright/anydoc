@@ -262,12 +262,13 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
                 // Keep note text bodies (real producers use a body
                 // placeholder; LibreOffice writes plain text boxes) but skip
                 // the slide-image and chrome placeholders.
-                if matches!(placeholder_type(sp), Some("sldImg" | "sldNum" | "hdr" | "ftr" | "dt"))
-                {
+                let placeholder = shape_placeholder(sp);
+                let ph_type = placeholder.map(|ph| ph.attr(ns::P, "type").unwrap_or("body"));
+                if matches!(ph_type, Some("sldImg" | "sldNum" | "hdr" | "ftr" | "dt")) {
                     continue;
                 }
                 if let Some(tx) = sp.find(ns::P, "txBody") {
-                    let shape = record_shape(sp, &notes_ctx, None);
+                    let shape = record_shape(sp, &notes_ctx, None, placeholder);
                     let text_body = record_text_body(&notes_ctx, &shape, 0);
                     parse_text_body(tx, &notes_ctx, None, &text_body, &mut notes_blocks)?;
                 }
@@ -283,14 +284,11 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
 
     let assets = std::mem::take(&mut assets.borrow_mut().assets);
     {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-            .map_err(|error| ConvertError::malformed(error.to_string()))?;
+        // The package is still open, and its index already names every part;
+        // a second archive open would re-parse the central directory.
+        let pkg = pkg.borrow();
         let mut source = source.borrow_mut();
-        for index in 0..archive.len() {
-            let file = archive
-                .by_index(index)
-                .map_err(|error| ConvertError::malformed(error.to_string()))?;
-            let part = file.name();
+        for (index, part) in pkg.part_names() {
             if part.starts_with("ppt/embeddings/") {
                 source.push(
                     part,
@@ -419,8 +417,41 @@ struct PhInfo {
     idx: Option<String>,
 }
 
-fn placeholder_type(sp: &Element) -> Option<&str> {
-    sp.first_descendant(ns::P, "ph").map(|ph| ph.attr(ns::P, "type").unwrap_or("body"))
+impl PhInfo {
+    /// The placeholder identity a resolved `p:ph` carries. Absent `type`
+    /// means `body`, per ST_PlaceholderType's default.
+    fn of(ph: &Element) -> PhInfo {
+        PhInfo {
+            ph_type: ph.attr(ns::P, "type").unwrap_or("body").to_string(),
+            idx: ph.attr(ns::P, "idx").map(str::to_string),
+        }
+    }
+}
+
+/// A shape's `p:ph` marker. Resolved once per shape and passed down, because
+/// each of the three consumers - the evidence record, the skip rule, and the
+/// style cascade - would otherwise repeat the same walk.
+///
+/// Placeholder markers live in a shape's non-visual properties. A text body
+/// holds only DrawingML, so it can never carry one, and the walk prunes every
+/// `txBody` subtree: without that, a shape with no placeholder - every plain
+/// text box, every table cell - costs a traversal of all its runs and text
+/// nodes to learn it has none.
+fn shape_placeholder(shape: &Element) -> Option<&Element> {
+    let mut stack: Vec<&Element> = shape.child_elems().collect();
+    stack.reverse();
+    while let Some(elem) = stack.pop() {
+        if elem.is(ns::P, "ph") {
+            return Some(elem);
+        }
+        if elem.local == "txBody" {
+            continue;
+        }
+        let start = stack.len();
+        stack.extend(elem.child_elems());
+        stack[start..].reverse();
+    }
+    None
 }
 
 fn parse_shapes(
@@ -456,11 +487,12 @@ fn parse_shapes_in_group(
         match child.local.as_str() {
             // Connector shapes carry the same `p:txBody` as plain shapes.
             "sp" | "cxnSp" => {
-                let shape = record_shape(child, ctx, group);
-                parse_shape(child, ctx, &shape, blocks)?;
+                let ph = shape_placeholder(child);
+                let shape = record_shape(child, ctx, group, ph);
+                parse_shape(child, ctx, &shape, ph, blocks)?;
             }
             "grpSp" => {
-                record_shape(child, ctx, group);
+                record_shape(child, ctx, group, shape_placeholder(child));
                 let nested = shape_resolved_transform(shape_native_transform(child), group)
                     .zip(
                         child
@@ -472,11 +504,11 @@ fn parse_shapes_in_group(
                 parse_shapes_in_group(child, ctx, blocks, nested)?;
             }
             "graphicFrame" => {
-                let shape = record_shape(child, ctx, group);
+                let shape = record_shape(child, ctx, group, shape_placeholder(child));
                 parse_graphic_frame(child, ctx, &shape, blocks)?;
             }
             "pic" => {
-                let shape = record_shape(child, ctx, group);
+                let shape = record_shape(child, ctx, group, shape_placeholder(child));
                 let descr = child
                     .first_descendant(ns::P, "cNvPr")
                     .and_then(|p| p.attr(ns::P, "descr"))
@@ -536,7 +568,12 @@ fn parse_shapes_in_group(
     Ok(())
 }
 
-fn record_shape(shape: &Element, ctx: &SlideCtx, group: Option<GroupCoordinates>) -> SourceLocator {
+fn record_shape(
+    shape: &Element,
+    ctx: &SlideCtx,
+    group: Option<GroupCoordinates>,
+    placeholder: Option<&Element>,
+) -> SourceLocator {
     let order = ctx.shape_counter.get();
     ctx.shape_counter.set(order + 1);
     let c_nv_pr = shape.first_descendant(ns::P, "cNvPr");
@@ -564,7 +601,6 @@ fn record_shape(shape: &Element, ctx: &SlideCtx, group: Option<GroupCoordinates>
         .and_then(|v| v.find(ns::A, "prstGeom"))
         .and_then(|v| v.attr(ns::A, "prst"))
         .map(str::to_string);
-    let placeholder = shape.first_descendant(ns::P, "ph");
     ctx.source.borrow_mut().map.nodes.last_mut().unwrap().metadata =
         Some(SourceMetadata::PptxShape(PptxShapeSource {
             kind: shape.local.clone(),
@@ -643,12 +679,10 @@ fn parse_shape(
     sp: &Element,
     ctx: &SlideCtx,
     shape: &SourceLocator,
+    placeholder: Option<&Element>,
     blocks: &mut Vec<Block>,
 ) -> Result<(), ConvertError> {
-    let ph = sp.first_descendant(ns::P, "ph").map(|p| PhInfo {
-        ph_type: p.attr(ns::P, "type").unwrap_or("body").to_string(),
-        idx: p.attr(ns::P, "idx").map(str::to_string),
-    });
+    let ph = placeholder.map(PhInfo::of);
     if let Some(ph) = &ph
         && matches!(ph.ph_type.as_str(), "sldNum" | "dt" | "ftr")
     {

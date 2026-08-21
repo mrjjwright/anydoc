@@ -94,9 +94,12 @@ fn detect_zip(bytes: &[u8]) -> Option<Format> {
         }
         // Content types can be stale or generic; the main part's mandated
         // root element (`w:document`, `p:presentation`, `workbook`) is the
-        // next authority.
-        if let Ok(Some(tree)) = pkg.optional_xml_part(&target.path)
-            && let Some(format) = tree.child_elems().next().and_then(root_element_format)
+        // next authority. Only its name is needed, so the part is streamed to
+        // its first tag rather than parsed into a tree the frontend would then
+        // build again.
+        if let Ok(Some(main)) = pkg.optional_part(&target.path)
+            && let Some(format) =
+                crate::package::xml::root_element_ns(&main).as_deref().and_then(root_element_format)
         {
             return Some(format);
         }
@@ -185,11 +188,11 @@ fn opc_format(content_type: &str) -> Option<Format> {
 
 /// Each OOXML main part has a mandated root element; its namespace (already
 /// normalized from Strict to Transitional at parse time) names the format.
-fn root_element_format(root: &Element) -> Option<Format> {
-    match root.ns.as_deref() {
-        Some(ns::W) => Some(Format::Docx),
-        Some(ns::P) => Some(Format::Pptx),
-        Some(SPREADSHEET_NS) => Some(Format::Excel),
+fn root_element_format(root_ns: &str) -> Option<Format> {
+    match root_ns {
+        ns::W => Some(Format::Docx),
+        ns::P => Some(Format::Pptx),
+        SPREADSHEET_NS => Some(Format::Excel),
         _ => None,
     }
 }

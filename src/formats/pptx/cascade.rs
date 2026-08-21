@@ -78,15 +78,40 @@ impl LevelStyle {
     }
 }
 
+/// The 0-based level a `lstStyle` child's local name declares
+/// (`lvl1pPr`..`lvl9pPr`), or `None` for any other child. The nine names are
+/// fixed by the schema, so the level is read off the one digit rather than
+/// built with `format!` and searched for.
+fn level_index(local: &str) -> Option<usize> {
+    let [digit] = local.strip_prefix("lvl")?.strip_suffix("pPr")?.as_bytes() else {
+        return None;
+    };
+    // `lvl0pPr` does not exist, so `b'0'` underflows to `None`, and any
+    // non-digit lands past `LEVELS`.
+    let level = usize::from(digit.checked_sub(b'1')?);
+    (level < LEVELS).then_some(level)
+}
+
+/// This is called once per shape and once per table cell, so it walks the
+/// `lstStyle`'s children once and dispatches each to its level, instead of
+/// scanning them again for each of the nine level names. The first child for
+/// a level wins, as a per-level `find` did.
 pub fn parse_level_styles(elem: Option<&Element>) -> LevelStyle {
     let mut out = LevelStyle::default();
     let Some(elem) = elem else {
         return out;
     };
-    for (i, slot) in out.levels.iter_mut().enumerate() {
-        let name = format!("lvl{}pPr", i + 1);
-        if let Some(ppr) = elem.child_elems().find(|e| e.is(ns::A, &name)) {
-            *slot = paragraph_props(ppr);
+    let mut seen = [false; LEVELS];
+    for child in elem.child_elems() {
+        if child.ns.as_deref() != Some(ns::A) {
+            continue;
+        }
+        let Some(level) = level_index(&child.local) else {
+            continue;
+        };
+        if !seen[level] {
+            seen[level] = true;
+            out.levels[level] = paragraph_props(child);
         }
     }
     out
@@ -151,7 +176,7 @@ pub struct Placeholder {
 pub fn collect_placeholders(sp_tree: &Element) -> Vec<Placeholder> {
     let mut out = Vec::new();
     for sp in sp_tree.descendants(ns::P, "sp") {
-        let Some(ph) = sp.first_descendant(ns::P, "ph") else {
+        let Some(ph) = super::shape_placeholder(sp) else {
             continue;
         };
         let styles =
