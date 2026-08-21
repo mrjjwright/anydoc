@@ -599,14 +599,38 @@ fn validate_fresh_para_ids(bytes: &[u8], ids: &[String]) -> Result<Vec<String>, 
     Ok(ids)
 }
 
+/// Report whether a root element opens a WordprocessingML story.
+///
+/// Only stories hold `w:p` and `w:tr`, the two elements that define a
+/// `w:paraId`. Styles, numbering, settings, themes, charts, diagrams and
+/// properties never do, so a part is dropped at its root element instead of
+/// being read to the end. The root, not the part name, decides, so a package
+/// that puts its document somewhere other than `word/document.xml` is covered.
+fn is_story_root(local: &[u8]) -> bool {
+    matches!(
+        local,
+        b"document"
+            | b"glossaryDocument"
+            | b"hdr"
+            | b"ftr"
+            | b"footnotes"
+            | b"endnotes"
+            | b"comments"
+    )
+}
+
 fn package_uses_para_id(
     bytes: &[u8],
     candidates: &std::collections::HashSet<String>,
 ) -> Result<bool, ConvertError> {
+    if candidates.is_empty() {
+        return Ok(false);
+    }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| ConvertError::malformed(format!("not a readable zip archive: {e}")))?;
+    let mut buffer = Vec::new();
     for index in 0..archive.len() {
-        let mut file = archive.by_index(index).map_err(|e| ConvertError::Malformed {
+        let file = archive.by_index(index).map_err(|e| ConvertError::Malformed {
             part: None,
             detail: format!("unreadable archive entry {index}: {e}"),
         })?;
@@ -614,32 +638,28 @@ fn package_uses_para_id(
             continue;
         }
         let part = file.name().to_string();
-        let mut xml = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut xml).map_err(|e| ConvertError::Malformed {
-            part: Some(part.clone()),
-            detail: format!("unreadable archive entry: {e}"),
-        })?;
-        let mut reader = Reader::from_reader(xml.as_slice());
+        let mut reader = Reader::from_reader(std::io::BufReader::new(file));
+        let mut root_seen = false;
         loop {
+            buffer.clear();
             let event = reader
-                .read_event()
+                .read_event_into(&mut buffer)
                 .map_err(|e| ConvertError::malformed_part(&part, format!("invalid XML: {e}")))?;
-            if let Event::Start(start) | Event::Empty(start) = &event {
-                for attribute in start.attributes() {
-                    let attribute = attribute.map_err(|e| {
-                        ConvertError::malformed_part(&part, format!("invalid XML attribute: {e}"))
-                    })?;
-                    if attribute.key.local_name().as_ref() == b"paraId"
-                        && candidates.contains(
-                            &String::from_utf8_lossy(attribute.value.as_ref()).to_ascii_uppercase(),
-                        )
-                    {
-                        return Ok(true);
-                    }
+            let start = match &event {
+                Event::Start(start) | Event::Empty(start) => start,
+                Event::Eof => break,
+                _ => continue,
+            };
+            let local = start.local_name();
+            if !root_seen {
+                root_seen = true;
+                if !is_story_root(local.as_ref()) {
+                    break;
                 }
+                continue;
             }
-            if matches!(event, Event::Eof) {
-                break;
+            if matches!(local.as_ref(), b"p" | b"tr") && para_id_is_listed(start, candidates)? {
+                return Ok(true);
             }
         }
     }
@@ -999,22 +1019,169 @@ pub(super) fn expand_paragraph_group(
             ));
         }
     }
-    let template = members[0].clone();
+    let template = &members[0];
     if members.iter().any(|locator| locator.path[0] < template.path[0]) {
         return Err(ConvertError::Unsupported(
             "the first group member must be the source-order template".into(),
         ));
     }
-    let mut output = bytes.to_vec();
-    let mut others: Vec<_> = members[1..].to_vec();
-    others.sort_by_key(|locator| std::cmp::Reverse(locator.path[0]));
-    for locator in others {
-        output = delete_paragraph(&output, &locator)?;
+    let mut fresh: Vec<String> = Vec::with_capacity(values.len());
+    for (para_id, _) in values {
+        let para_id = para_id.to_ascii_uppercase();
+        if para_id.len() != 8 || !para_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ConvertError::Unsupported(
+                "new DOCX paraId must be 8 hexadecimal digits".into(),
+            ));
+        }
+        fresh.push(para_id);
     }
-    for (para_id, text) in values.iter().rev() {
-        output = insert_paragraph_after(&output, &template, para_id, text)?;
+    let mut requested: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(fresh.len());
+    if fresh.iter().any(|id| !requested.insert(id.as_str())) {
+        return Err(ConvertError::Unsupported("new DOCX paraId is already in use".into()));
     }
-    delete_paragraph(&output, &template)
+    let removals: std::collections::HashSet<u32> =
+        members[1..].iter().map(|locator| locator.path[0]).collect();
+
+    let document = read_zip_part(bytes, &template.part)?;
+    let edited_document = rewrite_paragraph_group(
+        &document,
+        template.path[0],
+        &removals,
+        &fresh,
+        values,
+        &requested,
+        &template.part,
+    )?;
+    let edited =
+        rewrite_zip_entries_removing(bytes, &[(template.part.clone(), edited_document)], &[])?;
+    let reopened = super::parse_with_source(&edited)?;
+    let present: std::collections::HashSet<&str> = reopened
+        .source
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.locator.kind == SourceNodeKind::Paragraph && node.locator.part == template.part
+        })
+        .filter_map(|node| node.locator.native_id.as_deref())
+        .collect();
+    if fresh.iter().any(|id| !present.contains(id.as_str())) {
+        return Err(ConvertError::malformed("inserted DOCX paragraph did not retain its paraId"));
+    }
+    Ok(edited)
+}
+
+/// Replace a paragraph group in one streaming pass over one document part.
+///
+/// The template paragraph is captured once, every clone is written where the
+/// template stood, and every other member paragraph is skipped. The caller
+/// commits the archive once, so cost grows with the values, not with re-zips.
+fn rewrite_paragraph_group(
+    bytes: &[u8],
+    template_index: u32,
+    removals: &std::collections::HashSet<u32>,
+    fresh: &[String],
+    values: &[(String, String)],
+    requested: &std::collections::HashSet<&str>,
+    part: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut writer = Writer::new(Vec::with_capacity(bytes.len()));
+    let mut paragraph: Option<u32> = None;
+    let mut template_found = false;
+    let mut removed = 0usize;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        if let Event::Empty(start) = &event
+            && matches!(start.local_name().as_ref(), b"p" | b"tr")
+            && para_id_is_listed(start, requested)?
+        {
+            return Err(ConvertError::Unsupported("new DOCX paraId is already in use".into()));
+        }
+        if matches!(&event, Event::Start(start) if start.local_name().as_ref() == b"p") {
+            let index = paragraph.map_or(0, |value: u32| value + 1);
+            paragraph = Some(index);
+            let is_template = index == template_index;
+            let is_removed = !is_template && removals.contains(&index);
+            if !is_removed
+                && let Event::Start(start) = &event
+                && para_id_is_listed(start, requested)?
+            {
+                return Err(ConvertError::Unsupported("new DOCX paraId is already in use".into()));
+            }
+            if is_template {
+                template_found = true;
+                let template = read_element_fragment(&mut reader, event.into_owned(), part)?;
+                for (para_id, (_, text)) in fresh.iter().zip(values) {
+                    let clone = clone_paragraph(&template, para_id, text, part)?;
+                    writer.get_mut().extend_from_slice(&clone);
+                }
+                continue;
+            }
+            if is_removed {
+                removed += 1;
+                skip_element(&mut reader, part)?;
+                continue;
+            }
+        }
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        writer.write_event(event.into_owned()).map_err(xml_error)?;
+    }
+    if !template_found || removed != removals.len() {
+        return Err(ConvertError::Unsupported("DOCX paragraph locator was not found".into()));
+    }
+    Ok(writer.into_inner())
+}
+
+/// Report whether one element's `w:paraId` is one of the listed IDs, comparing
+/// case-insensitively without allocating per element.
+fn para_id_is_listed<Q>(
+    start: &BytesStart<'_>,
+    listed: &std::collections::HashSet<Q>,
+) -> Result<bool, ConvertError>
+where
+    Q: std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
+    for attribute in start.attributes() {
+        let attribute = attribute
+            .map_err(|e| ConvertError::malformed(format!("invalid XML attribute: {e}")))?;
+        if attribute.key.local_name().as_ref() != b"paraId" {
+            continue;
+        }
+        let value = attribute.value.as_ref();
+        if value.len() != 8 {
+            return Ok(false);
+        }
+        let mut upper = [0u8; 8];
+        for (slot, byte) in upper.iter_mut().zip(value) {
+            *slot = byte.to_ascii_uppercase();
+        }
+        return Ok(std::str::from_utf8(&upper).is_ok_and(|id| listed.contains(id)));
+    }
+    Ok(false)
+}
+
+/// Consume every event of the element whose start event was just read.
+fn skip_element(reader: &mut Reader<&[u8]>, part: &str) -> Result<(), ConvertError> {
+    let mut depth = 1u32;
+    while depth > 0 {
+        match reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?
+        {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            Event::Eof => {
+                return Err(ConvertError::malformed_part(part, "paragraph ends at end of file"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Replace an addressed image-and-caption template with caller-provided pairs.
@@ -1456,29 +1623,33 @@ fn rewrite_zip_entries_removing(
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| ConvertError::malformed(format!("not a readable zip archive: {e}")))?;
     let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let mut written = std::collections::HashSet::new();
+    let dropped: std::collections::HashSet<&str> = removals.iter().map(String::as_str).collect();
+    let replacements: std::collections::HashMap<&str, &[u8]> =
+        entries.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    let mut written: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(entries.len());
     for index in 0..archive.len() {
         let file = archive.by_index(index).map_err(|e| {
             ConvertError::malformed(format!("unreadable archive entry {index}: {e}"))
         })?;
-        if removals.iter().any(|name| name == file.name()) {
+        if dropped.contains(file.name()) {
             continue;
         }
-        if let Some((name, replacement)) = entries.iter().find(|(name, _)| name == file.name()) {
+        if let Some((name, replacement)) = replacements.get_key_value(file.name()) {
             output
                 .start_file(
-                    name,
+                    *name,
                     zip::write::SimpleFileOptions::default().compression_method(file.compression()),
                 )
                 .map_err(zip_error)?;
             output.write_all(replacement)?;
-            written.insert(name.clone());
+            written.insert(*name);
         } else {
             output.raw_copy_file(file).map_err(zip_error)?;
         }
     }
     for (name, contents) in entries {
-        if written.insert(name.clone()) {
+        if written.insert(name.as_str()) {
             output.start_file(name, zip::write::SimpleFileOptions::default()).map_err(zip_error)?;
             output.write_all(contents)?;
         }
@@ -3288,6 +3459,218 @@ mod tests {
                 &["BEEF0001".into()],
             )
             .is_err()
+        );
+    }
+
+    /// A DOCX shaped like a real merge template: a styled body, a run of
+    /// consecutive group members, a header, a footer and the package parts
+    /// every Word document carries, including one sizeable media part.
+    fn merge_template_docx(fillers: usize, members: usize) -> Vec<u8> {
+        let mut body = String::with_capacity((fillers + members) * 200);
+        for index in 0..fillers {
+            let id = 0x0001_0000u32 + index as u32;
+            body.push_str(&format!(
+                r#"<w:p w14:paraId="{id:08X}" w14:textId="{id:08X}"><w:pPr><w:pStyle w:val="Body"/><w:spacing w:after="120"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Section {index} </w:t></w:r><w:r><w:t>body text for paragraph {index}</w:t></w:r></w:p>"#
+            ));
+        }
+        for index in 0..members {
+            let id = 0xAAAA_0000u32 + index as u32;
+            body.push_str(&format!(
+                r#"<w:p w14:paraId="{id:08X}" w14:textId="{id:08X}"><w:pPr><w:pStyle w:val="Item"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr><w:r><w:rPr><w:i/></w:rPr><w:t>placeholder item {index}</w:t></w:r></w:p>"#
+            ));
+        }
+        body.push_str(
+            r#"<w:p w14:paraId="FFFF0001"><w:r><w:t>closing paragraph</w:t></w:r></w:p>"#,
+        );
+        let document = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>{body}</w:body></w:document>"#
+        );
+        let header = br#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:p w14:paraId="CCCC0001"><w:r><w:t>header</w:t></w:r></w:p></w:hdr>"#;
+        let footer = br#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:p w14:paraId="DDDD0001"><w:r><w:t>footer</w:t></w:r></w:p></w:ftr>"#;
+        let styles = br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:styleId="Body" w:type="paragraph"><w:name w:val="Body"/></w:style><w:style w:styleId="Item" w:type="paragraph"><w:name w:val="Item"/></w:style></w:styles>"#;
+        let media: Vec<u8> = (0..262_144u32).map(|byte| byte as u8).collect();
+        package(&[
+            ("word/document.xml", document.as_bytes()),
+            ("word/header1.xml", header),
+            ("word/footer1.xml", footer),
+            ("word/styles.xml", styles),
+            ("word/numbering.xml", b"<w:numbering/>"),
+            ("word/settings.xml", b"<w:settings/>"),
+            ("word/fontTable.xml", b"<w:fonts/>"),
+            ("word/theme/theme1.xml", b"<a:theme/>"),
+            ("word/media/image1.bin", &media),
+        ])
+    }
+
+    /// The group members of a `merge_template_docx`, in source order.
+    fn merge_template_members(bytes: &[u8]) -> Vec<SourceLocator> {
+        let parsed = to_document_with_source(bytes, Format::Docx).unwrap();
+        parsed
+            .source
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.locator.kind == SourceNodeKind::Paragraph
+                    && node.locator.native_id.as_deref().is_some_and(|id| id.starts_with("AAAA"))
+            })
+            .map(|node| node.locator.clone())
+            .collect()
+    }
+
+    fn merge_values(count: usize) -> Vec<(String, String)> {
+        (0..count)
+            .map(|index| {
+                (format!("{:08X}", 0xBEEF_0000u32 + index as u32), format!("merged value {index}"))
+            })
+            .collect()
+    }
+
+    /// The shape this rewrite replaced: delete each other member, insert each
+    /// value, then delete the template, re-zipping and reparsing every time.
+    fn sequential_paragraph_group(
+        bytes: &[u8],
+        members: &[SourceLocator],
+        values: &[(String, String)],
+    ) -> Vec<u8> {
+        let template = members[0].clone();
+        let mut output = bytes.to_vec();
+        let mut others: Vec<_> = members[1..].to_vec();
+        others.sort_by_key(|locator| std::cmp::Reverse(locator.path[0]));
+        for locator in others {
+            output = delete_paragraph(&output, &locator).unwrap();
+        }
+        for (para_id, text) in values.iter().rev() {
+            output = insert_paragraph_after(&output, &template, para_id, text).unwrap();
+        }
+        delete_paragraph(&output, &template).unwrap()
+    }
+
+    /// Run `work` on a worker thread. The run is killed and the test fails if
+    /// it has not finished within `limit`.
+    fn within_bounded_time(
+        limit: std::time::Duration,
+        label: &'static str,
+        work: impl FnOnce() + Send + 'static,
+    ) -> std::time::Duration {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            work();
+            let _ = sender.send(started.elapsed());
+        });
+        match receiver.recv_timeout(limit) {
+            Ok(elapsed) => elapsed,
+            Err(_) => {
+                eprintln!("{label} did not finish within {limit:?}; killing the run");
+                std::process::exit(101);
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_para_id_check_finds_stories_by_root_not_by_part_name() {
+        let bytes = package(&[
+            (
+                "content/main.xml",
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body><w:p w14:paraId="AAAA0001"><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>"#,
+            ),
+            (
+                "content/wordstyles.xml",
+                br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:styleId="BBBB0002"><w:name w:val="Item"/></w:style></w:styles>"#,
+            ),
+        ]);
+        assert!(validate_fresh_para_ids(&bytes, &["AAAA0001".into()]).is_err());
+        assert!(validate_fresh_para_ids(&bytes, &["CCCC0001".into()]).is_ok());
+    }
+
+    #[test]
+    fn paragraph_group_expansion_matches_the_sequential_shape_byte_for_byte() {
+        let bytes = merge_template_docx(12, 3);
+        let members = merge_template_members(&bytes);
+        assert_eq!(members.len(), 3);
+        let values = merge_values(5);
+        let batched = expand_paragraph_group(&bytes, &members, &values).unwrap();
+        let sequential = sequential_paragraph_group(&bytes, &members, &values);
+        assert_eq!(part(&batched, "word/document.xml"), part(&sequential, "word/document.xml"));
+        assert_eq!(part(&batched, "word/media/image1.bin"), part(&bytes, "word/media/image1.bin"));
+        assert_eq!(part(&batched, "word/header1.xml"), part(&bytes, "word/header1.xml"));
+        let xml = String::from_utf8(part(&batched, "word/document.xml")).unwrap();
+        assert!(!xml.contains("AAAA000"));
+        assert_eq!(xml.matches("<w:pStyle w:val=\"Item\"/>").count(), 5);
+        assert!(xml.contains("merged value 4"));
+    }
+
+    /// Cheapest of `rounds` expansions of `count` values.
+    fn paragraph_group_cost(
+        bytes: &[u8],
+        members: &[SourceLocator],
+        count: usize,
+        rounds: usize,
+    ) -> std::time::Duration {
+        let values = merge_values(count);
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..rounds {
+            let started = std::time::Instant::now();
+            let edited = expand_paragraph_group(bytes, members, &values).unwrap();
+            best = best.min(started.elapsed());
+            assert!(edited.len() > bytes.len());
+        }
+        best
+    }
+
+    #[test]
+    fn paragraph_group_expansion_cost_grows_linearly_with_values() {
+        const COUNTS: [usize; 4] = [400, 800, 1600, 3200];
+        let bytes = merge_template_docx(200, 4);
+        let members = merge_template_members(&bytes);
+        // Warm the heap at the largest size first, so every measurement below
+        // runs against the same steady-state allocator.
+        paragraph_group_cost(&bytes, &members, COUNTS[COUNTS.len() - 1], 1);
+        // Other work on the same machine can stall one measurement, so a run
+        // is retried; a quadratic expansion fails every attempt.
+        let mut report = String::new();
+        for attempt in 1..=3 {
+            let costs: Vec<std::time::Duration> = COUNTS
+                .iter()
+                .map(|count| paragraph_group_cost(&bytes, &members, *count, 2))
+                .collect();
+            report.clear();
+            let mut linear = true;
+            for (index, count) in COUNTS.iter().enumerate().skip(1) {
+                let growth = costs[index].as_secs_f64() / costs[index - 1].as_secs_f64().max(1e-6);
+                report.push_str(&format!(
+                    "{} values {:?} -> {count} values {:?} is {growth:.2}x; ",
+                    COUNTS[index - 1],
+                    costs[index - 1],
+                    costs[index]
+                ));
+                linear &= growth < 2.5;
+            }
+            println!("attempt {attempt}: {report}");
+            if linear {
+                return;
+            }
+        }
+        panic!("paragraph group expansion did not scale linearly: {report}");
+    }
+
+    #[test]
+    fn paragraph_group_expansion_of_two_hundred_values_stays_within_seconds() {
+        let elapsed = within_bounded_time(
+            std::time::Duration::from_secs(20),
+            "a 200-value paragraph group expansion",
+            || {
+                let bytes = merge_template_docx(400, 6);
+                let members = merge_template_members(&bytes);
+                let values = merge_values(200);
+                let edited = expand_paragraph_group(&bytes, &members, &values).unwrap();
+                let xml = String::from_utf8(part(&edited, "word/document.xml")).unwrap();
+                assert_eq!(xml.matches("<w:pStyle w:val=\"Item\"/>").count(), 200);
+            },
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "a 200-value paragraph group expansion took {elapsed:?}, over its 5 second budget"
         );
     }
 }
