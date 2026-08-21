@@ -13,7 +13,7 @@ use crate::shared::blockstyle::{BlockStyle, StyledRun};
 use crate::shared::delta::rebase_emphasis;
 use crate::shared::fields::field_result;
 use crate::shared::list::{ListEntry, ListKey, MarkerKind, flush_list};
-use crate::shared::text::clean_text;
+use crate::shared::text::{clean_char, clean_text_into};
 use lexer::{Lexer, Token};
 use std::collections::HashMap;
 use table::TableState;
@@ -405,6 +405,20 @@ struct Parser<'a> {
     table: TableState,
     dest: Destinations,
     assets: crate::shared::assets::AssetSink,
+
+    /// Text of the run being accumulated, and the route it was pushed under.
+    /// One node per run of same-routed text, not one per character.
+    run_text: String,
+    run_route: Option<TextRoute>,
+}
+
+/// Where a piece of text belongs: the destination capturing it, whether it is
+/// suppressed, and its character style. Text accumulates while this is stable.
+#[derive(Clone, Copy, PartialEq)]
+struct TextRoute {
+    capture: Capture,
+    suppress: bool,
+    style: Style,
 }
 
 impl<'a> Parser<'a> {
@@ -428,6 +442,8 @@ impl<'a> Parser<'a> {
             table: TableState::new(),
             dest: Destinations::default(),
             assets: crate::shared::assets::AssetSink::new(),
+            run_text: String::new(),
+            run_route: None,
         }
     }
 
@@ -535,9 +551,9 @@ impl<'a> Parser<'a> {
         match word {
             "u" => {
                 if self.accepts_text() {
-                    self.flush_pending();
+                    self.decode_pending();
                     if let Some(c) = self.decoder.unicode(param, self.state.uc_skip) {
-                        self.push_text(c.to_string());
+                        self.push_clean_char(c);
                     }
                 }
             }
@@ -831,23 +847,80 @@ impl<'a> Parser<'a> {
         if self.decoder.skip_char() {
             return;
         }
-        self.flush_pending();
-        self.push_text(c.to_string());
+        self.decode_pending();
+        self.push_clean_char(c);
     }
 
+    /// Decode the bytes held by the decoder into the current run, and emit
+    /// that run: the state a caller is about to change may be part of the
+    /// run's routing, and anything it appends must come after the run's text.
     fn flush_pending(&mut self) {
+        self.decode_pending();
+        self.flush_text_run();
+    }
+
+    /// Decode the bytes held by the decoder into the current run without
+    /// emitting it. Text-producing callers use this: their text continues the
+    /// run rather than closing it.
+    fn decode_pending(&mut self) {
         let encoding = self.state.font.and_then(|f| self.prelude.fonts.get(&f).copied());
         if let Some(text) = self.decoder.take_pending(encoding) {
-            self.push_text(text);
+            self.push_text(&text);
         }
     }
 
-    fn push_text(&mut self, text: String) {
-        let text = clean_text(&text);
-        if text.is_empty() {
+    /// Where text pushed right now belongs. Text is buffered under the route
+    /// in force when it arrived, so a later state change cannot re-route it.
+    fn route(&self) -> TextRoute {
+        TextRoute {
+            capture: self.state.capture,
+            suppress: self.state.suppress,
+            style: self.state.style,
+        }
+    }
+
+    /// Open the run for `route`, closing the previous one when the route has
+    /// changed. Same-route text keeps accumulating into one string.
+    fn open_text_run(&mut self, route: TextRoute) {
+        if self.run_route != Some(route) {
+            self.flush_text_run();
+            self.run_route = Some(route);
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        let route = self.route();
+        // Picture payload bytes are collected raw in the token loop.
+        if route.capture == Capture::Pict {
             return;
         }
-        match self.state.capture {
+        self.open_text_run(route);
+        clean_text_into(text, &mut self.run_text);
+    }
+
+    fn push_clean_char(&mut self, c: char) {
+        let route = self.route();
+        if route.capture == Capture::Pict {
+            return;
+        }
+        let Some(c) = clean_char(c) else {
+            return;
+        };
+        self.open_text_run(route);
+        self.run_text.push(c);
+    }
+
+    /// Emit the accumulated run as one node under the route it was pushed
+    /// under.
+    fn flush_text_run(&mut self) {
+        let Some(route) = self.run_route.take() else {
+            return;
+        };
+        if self.run_text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.run_text);
+        match route.capture {
             Capture::ListText => {
                 if let Some(lt) = &mut self.dest.listtext {
                     lt.push_str(&text);
@@ -859,11 +932,10 @@ impl<'a> Parser<'a> {
                 }
             }
             Capture::Bookmark => self.dest.bookmark.push_str(&text),
-            // Picture payload bytes are collected raw in the token loop.
             Capture::Pict => {}
             Capture::None => {
-                if !self.state.suppress {
-                    self.inlines.push(Inline::Text { text, style: self.state.style });
+                if !route.suppress {
+                    self.inlines.push(Inline::Text { text, style: route.style });
                 }
             }
         }

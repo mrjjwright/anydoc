@@ -6,6 +6,14 @@
 /// they carry meaning in Arabic/Indic shaping and emoji sequences.
 pub fn clean_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    clean_text_into(text, &mut out);
+    out
+}
+
+/// [`clean_text`] appending into an existing buffer, so a caller accumulating
+/// a run of text pays no allocation per piece.
+pub fn clean_text_into(text: &str, out: &mut String) {
+    out.reserve(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -23,7 +31,19 @@ pub fn clean_text(text: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+}
+
+/// [`clean_text`] for a single character, for callers pushing one character at
+/// a time: `None` when the character is dropped. A lone CR is a break, so it
+/// normalizes to a space exactly as `clean_text` does at the end of a piece.
+pub fn clean_char(c: char) -> Option<char> {
+    match c {
+        '\u{a0}' | '\r' | '\n' => Some(' '),
+        '\u{ad}' | '\u{200b}' | '\u{feff}' => None,
+        '\t' => Some('\t'),
+        c if c.is_control() => None,
+        c => Some(c),
+    }
 }
 
 /// XML whitespace, the S production of XML 1.0: the only characters an

@@ -450,12 +450,25 @@ impl Runs {
     }
 
     fn lookup(&self, fc: u32) -> Option<&RunProps> {
+        self.lookup_span(fc).0
+    }
+
+    /// The same answer as [`Runs::lookup`] plus the `fc` half-open span over
+    /// which that answer is unchanged, so a caller stepping through a stream
+    /// pays one binary search per run instead of one per character.
+    fn lookup_span(&self, fc: u32) -> (Option<&RunProps>, u32, u32) {
         let idx = self.runs.partition_point(|r| r.fc_start <= fc);
+        let next_start = self.runs.get(idx).map(|r| r.fc_start).unwrap_or(u32::MAX);
         if idx == 0 {
-            return None;
+            return (None, 0, next_start);
         }
         let run = &self.runs[idx - 1];
-        (fc < run.fc_end).then_some(&run.props)
+        if fc < run.fc_end {
+            (Some(&run.props), run.fc_start, run.fc_end.min(next_start))
+        } else {
+            // A gap between runs: no props until the next run starts.
+            (None, run.fc_end, next_start)
+        }
     }
 }
 
@@ -638,6 +651,27 @@ struct EffectivePap {
     effective: PapDelta,
 }
 
+/// The resolved character style of the formatting run the walk is inside.
+/// Valid while `fc` stays in `[lo, hi)` and the text piece is unchanged: the
+/// three inputs of [`Assembler::char_style`].
+#[derive(Default)]
+struct CharStyleCache {
+    lo: u32,
+    hi: u32,
+    piece: Option<u32>,
+    style: Style,
+}
+
+impl CharStyleCache {
+    fn get(&self, fc: u32, piece: Option<u32>) -> Option<Style> {
+        (fc >= self.lo && fc < self.hi && piece == self.piece).then_some(self.style)
+    }
+
+    fn store(&mut self, lo: u32, hi: u32, piece: Option<u32>, style: Style) {
+        *self = CharStyleCache { lo, hi, piece, style };
+    }
+}
+
 struct ParaBuilder {
     inlines: Vec<Inline>,
     fields: Vec<FieldFrame>,
@@ -730,6 +764,7 @@ impl Assembler {
         let mut row: Vec<Vec<Block>> = Vec::new();
         let mut table_rows: Vec<DocRow> = Vec::new();
         let mut para = ParaBuilder::new();
+        let mut style_cache = CharStyleCache::default();
 
         let mut i = lo;
         while i < hi.min(self.text.chars.len()) {
@@ -805,11 +840,11 @@ impl Assembler {
                 '\u{14}' => para.field_separate(),
                 '\u{15}' => para.field_end(),
                 '\t' => {
-                    let style = self.char_style(fc, i);
+                    let style = self.char_style(fc, i, &mut style_cache);
                     para.push_char(' ', style);
                 }
                 '\u{1e}' => {
-                    let style = self.char_style(fc, i);
+                    let style = self.char_style(fc, i, &mut style_cache);
                     para.push_char('-', style);
                 }
                 // Inline picture special character: extract the payload
@@ -822,7 +857,7 @@ impl Assembler {
                 '\u{2}' | '\u{5}' | '\u{8}' | '\u{1f}' => {}
                 c if c.is_control() => {}
                 c => {
-                    let style = self.char_style(fc, i);
+                    let style = self.char_style(fc, i, &mut style_cache);
                     para.push_char(c, style);
                 }
             }
@@ -843,17 +878,28 @@ impl Assembler {
 
     /// Effective character style in specification order: paragraph/character
     /// style chain -> CHPX (toggles vs the style base) -> piece Prm.
-    fn char_style(&self, fc: u32, char_index: usize) -> Style {
-        let para_istd = self.papx.lookup(fc).map(|p| p.istd).unwrap_or(0);
-        let chpx = self.chpx.lookup(fc).map(|p| p.chpx.as_slice()).unwrap_or(&[]);
+    ///
+    /// Resolution is cached over the `fc` span where both the CHPX and the
+    /// PAPX run are unchanged, so a paragraph of text costs one resolution
+    /// per formatting run rather than one per character.
+    fn char_style(&self, fc: u32, char_index: usize, cache: &mut CharStyleCache) -> Style {
+        let piece = self.text.piece_of.get(char_index).copied();
+        if let Some(hit) = cache.get(fc, piece) {
+            return hit;
+        }
+        let (papx, papx_lo, papx_hi) = self.papx.lookup_span(fc);
+        let (chpx_props, chpx_lo, chpx_hi) = self.chpx.lookup_span(fc);
+        let para_istd = papx.map(|p| p.istd).unwrap_or(0);
+        let chpx = chpx_props.map(|p| p.chpx.as_slice()).unwrap_or(&[]);
         let istd = chpx_istd(chpx).unwrap_or(para_istd);
         let base = self.stylesheet.get(istd).chp;
         let mut style = apply_chpx(chpx, base, base);
-        if let Some(&piece_idx) = self.text.piece_of.get(char_index)
+        if let Some(piece_idx) = piece
             && let Some(piece_prc) = self.piece_prm(piece_idx as usize)
         {
             style = apply_chpx(piece_prc, style, base);
         }
+        cache.store(papx_lo.max(chpx_lo), papx_hi.min(chpx_hi), piece, style);
         style
     }
 
