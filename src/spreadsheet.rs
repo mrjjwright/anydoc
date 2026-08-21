@@ -556,26 +556,32 @@ fn archive_selected_parts(
     Ok(ArchiveSelection { names, parts })
 }
 
-/// Replace parts while copying every untouched entry's stored bytes without recompressing.
-fn replace_archive_parts_raw(
+/// Commit every replacement and addition in one archive pass.
+///
+/// Untouched entries are raw-copied, so their stored bytes are never inflated and
+/// re-deflated. Replacements are looked up by name in a map, never by rescanning a list.
+fn commit_archive_raw(
     bytes: &[u8],
-    replacements: &BTreeMap<String, Vec<u8>>,
+    replacements: &BTreeMap<&str, &[u8]>,
+    additions: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, ConvertError> {
     let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
     let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for index in 0..input.len() {
         let file = input.by_index_raw(index).map_err(zip_error)?;
-        let name = file.name().to_string();
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(file.compression())
             .last_modified_time(file.last_modified().unwrap_or_default());
+        let replacement = replacements.get(file.name()).copied();
         if file.is_dir() {
+            let name = file.name().to_string();
             drop(file);
             output.add_directory(name, options).map_err(zip_error)?;
             continue;
         }
-        match replacements.get(&name) {
+        match replacement {
             Some(body) => {
+                let name = file.name().to_string();
                 drop(file);
                 output.start_file(name, options).map_err(zip_error)?;
                 output.write_all(body)?;
@@ -583,7 +589,21 @@ fn replace_archive_parts_raw(
             None => output.raw_copy_file(file).map_err(zip_error)?,
         }
     }
+    for (name, body) in additions {
+        output.start_file(*name, zip::write::SimpleFileOptions::default()).map_err(zip_error)?;
+        output.write_all(body)?;
+    }
     Ok(output.finish().map_err(zip_error)?.into_inner())
+}
+
+/// Replace parts while copying every untouched entry's stored bytes without recompressing.
+fn replace_archive_parts_raw(
+    bytes: &[u8],
+    replacements: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, ConvertError> {
+    let borrowed: BTreeMap<&str, &[u8]> =
+        replacements.iter().map(|(name, body)| (name.as_str(), body.as_slice())).collect();
+    commit_archive_raw(bytes, &borrowed, &[])
 }
 
 /// One cell in a newly built workbook.
@@ -773,43 +793,68 @@ pub fn xlsx_style_cell_at(
     fill_color: Option<&str>,
     wrap_text: bool,
 ) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
-    let parsed = crate::formats::parse_with_source(bytes, crate::Format::Excel)?;
-    let exists = parsed.source.nodes.iter().any(|node| {
-        node.locator.kind == SourceNodeKind::Cell
-            && node.locator.part == sheet.part
-            && node.locator.native_id.as_deref() == Some(address)
-    });
-    let with_cell = if exists {
-        bytes.to_vec()
-    } else {
-        xlsx_edit_cell_at(bytes, sheet, address, XlsxCellEdit::Clear)?.0
-    };
-    let original = archive_parts(bytes)?;
-    let parts = archive_parts(&with_cell)?;
-    let styles = parts
-        .get("xl/styles.xml")
-        .ok_or_else(|| ConvertError::MissingPart { part: "xl/styles.xml".into() })?;
-    let (changed_styles, style_index) = append_cell_style(styles, fill_color, wrap_text)?;
-    let with_styles = rewrite_archive(&with_cell, "xl/styles.xml", &changed_styles)?;
-    let parts = archive_parts(&with_styles)?;
-    let worksheet = parts
+    if sheet.format != "xlsx"
+        || sheet.kind != SourceNodeKind::Sheet
+        || !sheet.part.starts_with("xl/worksheets/")
+    {
+        return Err(ConvertError::Unsupported(
+            "cell styling requires a reader-produced XLSX sheet locator".into(),
+        ));
+    }
+    parse_address(address)?;
+    const STYLES: &str = "xl/styles.xml";
+    let selection = archive_selected_parts(bytes, &[sheet.part.clone(), STYLES.to_string()])?;
+    let worksheet = selection
+        .parts
         .get(&sheet.part)
         .ok_or_else(|| ConvertError::MissingPart { part: sheet.part.clone() })?;
-    let changed_sheet = rewrite_cell_style(worksheet, address, style_index)?;
-    let output = rewrite_archive(&with_styles, &sheet.part, &changed_sheet)?;
-    let reopened = archive_parts(&output)?;
-    let entries = original
-        .iter()
-        .map(|(part, before)| {
-            let identical = reopened.get(part).is_some_and(|after| after == before);
-            PreservationEntry {
-                part: part.clone(),
-                byte_identical: identical,
-                reason: if identical { String::new() } else { "addressed cell style".into() },
+    let styles = selection
+        .parts
+        .get(STYLES)
+        .ok_or_else(|| ConvertError::MissingPart { part: STYLES.into() })?;
+    let (changed_styles, style_index) = append_cell_style(styles, fill_color, wrap_text)?;
+    // One worksheet scan answers cell existence; a full semantic workbook parse is not needed.
+    let with_cell = if worksheet_contains_cell(worksheet, address)? {
+        None
+    } else {
+        Some(rewrite_cell(worksheet, address, &XlsxCellEdit::Clear, true)?)
+    };
+    let changed_sheet = rewrite_cell_style(
+        with_cell.as_deref().unwrap_or(worksheet.as_slice()),
+        address,
+        style_index,
+    )?;
+    let replacements: BTreeMap<&str, &[u8]> = BTreeMap::from([
+        (STYLES, changed_styles.as_slice()),
+        (sheet.part.as_str(), changed_sheet.as_slice()),
+    ]);
+    let output = commit_archive_raw(bytes, &replacements, &[])?;
+    let ledger = commit_ledger(
+        &selection.names,
+        &selection.parts,
+        &replacements,
+        &[],
+        "addressed cell style",
+    );
+    Ok((output, ledger))
+}
+
+/// True when the worksheet already carries a `c` element for this A1 address.
+fn worksheet_contains_cell(xml: &[u8], address: &str) -> Result<bool, ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    let target = address.as_bytes();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) | Event::Empty(start)
+                if start.name().as_ref() == b"c"
+                    && attribute(&start, b"r").as_deref() == Some(target) =>
+            {
+                return Ok(true);
             }
-        })
-        .collect();
-    Ok((output, PreservationLedger { entries }))
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+    }
 }
 
 /// Set one worksheet column width without rebuilding the workbook.
@@ -886,33 +931,16 @@ pub fn xlsx_add_sheet(
     )?;
     let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
     let new_part = format!("xl/worksheets/sheet{number}.xml");
-    let output = rewrite_archive_parts(
-        bytes,
-        &[
-            ("xl/workbook.xml", workbook_changed.as_bytes()),
-            ("xl/_rels/workbook.xml.rels", rels_changed.as_bytes()),
-            ("[Content_Types].xml", types_changed.as_bytes()),
-        ],
-        Some((&new_part, sheet_xml.as_bytes())),
-    )?;
-    let reopened = archive_parts(&output)?;
-    let mut entries: Vec<_> = original
-        .iter()
-        .map(|(part, before)| {
-            let identical = reopened.get(part).is_some_and(|after| after == before);
-            PreservationEntry {
-                part: part.clone(),
-                byte_identical: identical,
-                reason: if identical { String::new() } else { "sheet addition".into() },
-            }
-        })
-        .collect();
-    entries.push(PreservationEntry {
-        part: format!("xl/worksheets/sheet{number}.xml"),
-        byte_identical: false,
-        reason: "sheet addition".into(),
-    });
-    Ok((output, PreservationLedger { entries }))
+    let replacements: BTreeMap<&str, &[u8]> = BTreeMap::from([
+        ("xl/workbook.xml", workbook_changed.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels_changed.as_bytes()),
+        ("[Content_Types].xml", types_changed.as_bytes()),
+    ]);
+    let additions: [(&str, &[u8]); 1] = [(new_part.as_str(), sheet_xml.as_bytes())];
+    let output = commit_archive_raw(bytes, &replacements, &additions)?;
+    let names: Vec<String> = original.keys().cloned().collect();
+    let ledger = commit_ledger(&names, &original, &replacements, &additions, "sheet addition");
+    Ok((output, ledger))
 }
 
 fn insert_before(text: &str, marker: &str, addition: &str) -> Result<String, ConvertError> {
@@ -924,34 +952,51 @@ fn insert_before(text: &str, marker: &str, addition: &str) -> Result<String, Con
     Ok(output)
 }
 
+/// Test-only convenience wrapper over `commit_archive_raw`.
+#[cfg(test)]
 fn rewrite_archive_parts(
     bytes: &[u8],
     replacements: &[(&str, &[u8])],
     added: Option<(&str, &[u8])>,
 ) -> Result<Vec<u8>, ConvertError> {
-    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
-    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for index in 0..input.len() {
-        let mut file = input.by_index(index).map_err(zip_error)?;
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(file.compression())
-            .last_modified_time(file.last_modified().unwrap_or_default());
-        if file.is_dir() {
-            output.add_directory(file.name(), options).map_err(zip_error)?;
-            continue;
-        }
-        output.start_file(file.name(), options).map_err(zip_error)?;
-        if let Some((_, replacement)) = replacements.iter().find(|(name, _)| *name == file.name()) {
-            output.write_all(replacement)?;
-        } else {
-            std::io::copy(&mut file, &mut output)?;
-        }
+    let map: BTreeMap<&str, &[u8]> = replacements.iter().copied().collect();
+    let additions: Vec<(&str, &[u8])> = added.into_iter().collect();
+    commit_archive_raw(bytes, &map, &additions)
+}
+
+/// Preservation entries for one commit, without reopening the archive.
+///
+/// Raw-copied entries are byte-identical by construction, so only the parts this
+/// commit actually wrote need comparing.
+fn commit_ledger(
+    names: &[String],
+    unchanged: &BTreeMap<String, Vec<u8>>,
+    replacements: &BTreeMap<&str, &[u8]>,
+    additions: &[(&str, &[u8])],
+    reason: &str,
+) -> PreservationLedger {
+    let mut entries: Vec<PreservationEntry> = names
+        .iter()
+        .map(|name| {
+            let identical = match replacements.get(name.as_str()) {
+                Some(body) => unchanged.get(name).is_some_and(|before| before == body),
+                None => true,
+            };
+            PreservationEntry {
+                part: name.clone(),
+                byte_identical: identical,
+                reason: if identical { String::new() } else { reason.into() },
+            }
+        })
+        .collect();
+    for (name, _) in additions {
+        entries.push(PreservationEntry {
+            part: (*name).to_string(),
+            byte_identical: false,
+            reason: reason.into(),
+        });
     }
-    if let Some((name, body)) = added {
-        output.start_file(name, zip::write::SimpleFileOptions::default()).map_err(zip_error)?;
-        output.write_all(body)?;
-    }
-    Ok(output.finish().map_err(zip_error)?.into_inner())
+    PreservationLedger { entries }
 }
 
 fn write_column(writer: &mut Writer<Vec<u8>>, column: u32, width: f64) -> Result<(), ConvertError> {
@@ -1779,14 +1824,13 @@ pub fn xlsx_set_sheet_images(
     }
     let mut anchors = String::new();
     let mut relationships = String::new();
-    let mut additions: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut media_parts: Vec<String> = Vec::with_capacity(placements.len());
     for (index, placement) in placements.iter().enumerate() {
         let extension = placement.extension.to_ascii_lowercase();
         let extension = if extension == "jpg" { "jpeg".to_string() } else { extension };
         let image_number = media_number + index as u32;
         let relationship = format!("rId{}", index + 1);
-        let media_part = format!("xl/media/image{image_number}.{extension}");
-        additions.push((media_part.clone(), placement.bytes.clone()));
+        media_parts.push(format!("xl/media/image{image_number}.{extension}"));
         relationships.push_str(&format!(r#"<Relationship Id="{relationship}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image{image_number}.{extension}"/>"#));
         let row = placement.row_index + 1;
         let col = placement.column_index;
@@ -1829,37 +1873,31 @@ pub fn xlsx_set_sheet_images(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="{relationship_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing{drawing_number}.xml"/></Relationships>"#
         )
     };
-    let mut replacements = vec![(sheet.part.as_str(), sheet_changed.as_bytes())];
+    // Everything this operation writes is accumulated first, then committed in one
+    // archive pass. Never re-round-trip the package once per image.
+    let mut replacements: BTreeMap<&str, &[u8]> =
+        BTreeMap::from([(sheet.part.as_str(), sheet_changed.as_bytes())]);
     if !is_new_drawing {
-        replacements.push((drawing_part.as_str(), drawing_xml.as_slice()));
+        replacements.insert(drawing_part.as_str(), drawing_xml.as_slice());
         if original.contains_key(&drawing_rels) {
-            replacements.push((drawing_rels.as_str(), drawing_rels_xml.as_slice()));
+            replacements.insert(drawing_rels.as_str(), drawing_rels_xml.as_slice());
         }
     }
-    let mut current = rewrite_archive_parts(bytes, &replacements, None)?;
+    let mut additions: Vec<(&str, &[u8])> = Vec::with_capacity(placements.len() + 3);
     if original.contains_key(&sheet_rels_part) {
-        current = rewrite_archive_parts(
-            &current,
-            &[(sheet_rels_part.as_str(), sheet_rels_changed.as_bytes())],
-            None,
-        )?;
+        replacements.insert(sheet_rels_part.as_str(), sheet_rels_changed.as_bytes());
     } else {
-        current = rewrite_archive_parts(
-            &current,
-            &[],
-            Some((&sheet_rels_part, sheet_rels_changed.as_bytes())),
-        )?;
+        additions.push((sheet_rels_part.as_str(), sheet_rels_changed.as_bytes()));
     }
-    for (name, body) in additions {
-        current = rewrite_archive_parts(&current, &[], Some((&name, &body)))?;
+    for (name, placement) in media_parts.iter().zip(placements) {
+        additions.push((name.as_str(), placement.bytes.as_slice()));
     }
-    if is_new_drawing {
-        current = rewrite_archive_parts(&current, &[], Some((&drawing_part, &drawing_xml)))?;
-        current = rewrite_archive_parts(&current, &[], Some((&drawing_rels, &drawing_rels_xml)))?;
-        let parts = archive_parts(&current)?;
-        let content_types = std::str::from_utf8(&parts["[Content_Types].xml"])
+    let content_types_changed = if is_new_drawing {
+        additions.push((drawing_part.as_str(), drawing_xml.as_slice()));
+        additions.push((drawing_rels.as_str(), drawing_rels_xml.as_slice()));
+        let content_types = std::str::from_utf8(&original["[Content_Types].xml"])
             .map_err(|_| ConvertError::malformed("content types are not UTF-8 XML"))?;
-        let mut additions = format!(
+        let mut overrides = format!(
             r#"<Override PartName="/{drawing_part}" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>"#
         );
         for extension in placements
@@ -1870,30 +1908,27 @@ pub fn xlsx_set_sheet_images(
             let extension = if extension == "jpg" { "jpeg" } else { extension.as_str() };
             if !content_types.contains(&format!(r#"Extension="{extension}""#)) {
                 let mime = if extension == "png" { "image/png" } else { "image/jpeg" };
-                additions.push_str(&format!(
+                overrides.push_str(&format!(
                     r#"<Default Extension="{extension}" ContentType="{mime}"/>"#
                 ));
             }
         }
-        let changed = insert_before(content_types, "</Types>", &additions)?;
-        current = rewrite_archive(&current, "[Content_Types].xml", changed.as_bytes())?;
-    } else if !original.contains_key(&drawing_rels) {
-        current = rewrite_archive_parts(&current, &[], Some((&drawing_rels, &drawing_rels_xml)))?;
+        Some(insert_before(content_types, "</Types>", &overrides)?)
+    } else {
+        if !original.contains_key(&drawing_rels) {
+            additions.push((drawing_rels.as_str(), drawing_rels_xml.as_slice()));
+        }
+        None
+    };
+    if let Some(changed) = &content_types_changed {
+        replacements.insert("[Content_Types].xml", changed.as_bytes());
     }
-    let reopened = archive_parts(&current)?;
-    let entries = reopened
-        .iter()
-        .map(|(part, after)| PreservationEntry {
-            part: part.clone(),
-            byte_identical: original.get(part).is_some_and(|before| before == after),
-            reason: if original.get(part).is_some_and(|before| before == after) {
-                String::new()
-            } else {
-                "worksheet image creation".into()
-            },
-        })
-        .collect();
-    Ok((current, PreservationLedger { entries }))
+    let current = commit_archive_raw(bytes, &replacements, &additions)?;
+    let names: Vec<String> = original.keys().cloned().collect();
+    let mut ledger =
+        commit_ledger(&names, &original, &replacements, &additions, "worksheet image creation");
+    ledger.entries.sort_by(|left, right| left.part.cmp(&right.part));
+    Ok((current, ledger))
 }
 
 fn drawing_relationship(xml: &str) -> Option<(String, String)> {
@@ -1958,20 +1993,7 @@ pub fn xlsx_edit_cell(
         .get(&locator.part)
         .ok_or_else(|| ConvertError::MissingPart { part: locator.part.clone() })?;
     let changed = rewrite_cell(worksheet, address, &edit, false)?;
-    let output = rewrite_archive(bytes, &locator.part, &changed)?;
-    let reopened = archive_parts(&output)?;
-    let entries = original
-        .iter()
-        .map(|(part, before)| {
-            let identical = reopened.get(part).is_some_and(|after| after == before);
-            PreservationEntry {
-                part: part.clone(),
-                byte_identical: identical,
-                reason: if identical { String::new() } else { "addressed worksheet edit".into() },
-            }
-        })
-        .collect();
-    Ok((output, PreservationLedger { entries }))
+    write_changed_part(bytes, &original, &locator.part, &changed, "addressed worksheet edit")
 }
 
 /// Set or create a cell by A1 address within a reader-produced worksheet locator.
@@ -2073,28 +2095,19 @@ pub fn xlsx_ensure_table_rows(
         .get(&sheet.part)
         .ok_or_else(|| ConvertError::MissingPart { part: sheet.part.clone() })?;
     let changed_sheet = clone_template_rows(worksheet, template_row, last_row)?;
-    let intermediate = rewrite_archive(bytes, &sheet.part, &changed_sheet)?;
     let end_address =
         format!("{}{}", column_name((end_column - 1) as usize), current_end_row.max(last_row));
     let new_reference =
         format!("{}{}:{end_address}", column_name((start_column - 1) as usize), header_row);
-    let intermediate_parts = archive_parts(&intermediate)?;
-    let changed_table =
-        rewrite_table_reference_with_filter(&intermediate_parts[&table.part], &new_reference)?;
-    let output = rewrite_archive(&intermediate, &table.part, &changed_table)?;
-    let reopened = archive_parts(&output)?;
-    let entries = original
-        .iter()
-        .map(|(part, before)| {
-            let identical = reopened.get(part).is_some_and(|after| after == before);
-            PreservationEntry {
-                part: part.clone(),
-                byte_identical: identical,
-                reason: if identical { String::new() } else { "table row expansion".into() },
-            }
-        })
-        .collect();
-    Ok((output, PreservationLedger { entries }))
+    let changed_table = rewrite_table_reference_with_filter(table_xml, &new_reference)?;
+    let replacements: BTreeMap<&str, &[u8]> = BTreeMap::from([
+        (sheet.part.as_str(), changed_sheet.as_slice()),
+        (table.part.as_str(), changed_table.as_slice()),
+    ]);
+    let output = commit_archive_raw(bytes, &replacements, &[])?;
+    let names: Vec<String> = original.keys().cloned().collect();
+    let ledger = commit_ledger(&names, &original, &replacements, &[], "table row expansion");
+    Ok((output, ledger))
 }
 
 fn table_reference(xml: &[u8]) -> Result<String, ConvertError> {
@@ -2309,12 +2322,12 @@ fn write_changed_part(
     changed: &[u8],
     reason: &str,
 ) -> Result<(Vec<u8>, PreservationLedger), ConvertError> {
-    let output = rewrite_archive(bytes, part, changed)?;
-    let reopened = archive_parts(&output)?;
+    let replacements: BTreeMap<&str, &[u8]> = BTreeMap::from([(part, changed)]);
+    let output = commit_archive_raw(bytes, &replacements, &[])?;
     let entries = original
         .iter()
         .map(|(name, before)| {
-            let identical = reopened.get(name).is_some_and(|after| after == before);
+            let identical = name != part || before.as_slice() == changed;
             PreservationEntry {
                 part: name.clone(),
                 byte_identical: identical,
@@ -2340,32 +2353,6 @@ fn archive_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ConvertError
         parts.insert(file.name().to_string(), part);
     }
     Ok(parts)
-}
-
-fn rewrite_archive(
-    bytes: &[u8],
-    target: &str,
-    replacement: &[u8],
-) -> Result<Vec<u8>, ConvertError> {
-    let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
-    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for index in 0..input.len() {
-        let mut file = input.by_index(index).map_err(zip_error)?;
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(file.compression())
-            .last_modified_time(file.last_modified().unwrap_or_default());
-        if file.is_dir() {
-            output.add_directory(file.name(), options).map_err(zip_error)?;
-            continue;
-        }
-        output.start_file(file.name(), options).map_err(zip_error)?;
-        if file.name() == target {
-            output.write_all(replacement)?;
-        } else {
-            std::io::copy(&mut file, &mut output)?;
-        }
-    }
-    Ok(output.finish().map_err(zip_error)?.into_inner())
 }
 
 fn rewrite_cell(
@@ -2799,12 +2786,188 @@ mod glinda_special_tests {
     #[test]
     fn package_comparison_proves_non_target_parts_and_reports_drift() {
         let input = workbook();
-        let changed = rewrite_archive(&input, "xl/styles.xml", b"changed").unwrap();
+        let changed =
+            rewrite_archive_parts(&input, &[("xl/styles.xml", b"changed")], None).unwrap();
         let allowed = xlsx_compare_packages(&input, &changed, &["xl/styles.xml".into()]).unwrap();
         assert!(allowed.passed);
         let refused = xlsx_compare_packages(&input, &changed, &[]).unwrap();
         assert!(!refused.passed);
         assert_eq!(refused.mismatched_parts, vec!["xl/styles.xml"]);
+    }
+}
+
+#[cfg(test)]
+mod package_cost_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Kill the run and fail the test if `work` has not finished inside `KILL`.
+    ///
+    /// `runs` repeats give the fastest observed time, so a busy build machine
+    /// cannot turn a cost regression check into a coin flip.
+    fn fastest(label: &'static str, runs: u32, work: impl Fn() + Send + 'static) -> Duration {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut best = Duration::MAX;
+            for _ in 0..runs {
+                let started = Instant::now();
+                work();
+                best = best.min(started.elapsed());
+            }
+            let _ = sender.send(best);
+        });
+        match receiver.recv_timeout(KILL) {
+            Ok(elapsed) => elapsed,
+            Err(_) => {
+                eprintln!("{label} did not finish within {KILL:?}; killing the run");
+                std::process::exit(101);
+            }
+        }
+    }
+
+    const KILL: Duration = Duration::from_secs(20);
+    const BUDGET: Duration = Duration::from_secs(3);
+
+    fn sheet_locator() -> SourceLocator {
+        SourceLocator {
+            format: "xlsx".into(),
+            part: "xl/worksheets/sheet1.xml".into(),
+            kind: SourceNodeKind::Sheet,
+            native_id: Some("rId1".into()),
+            native_name: Some("Data".into()),
+            path: vec![0],
+        }
+    }
+
+    /// A valid workbook with `cells` populated cells and `fillers` unrelated parts of
+    /// `filler_bytes` each. The fillers stand in for the drawings, media, charts and
+    /// macro streams a real workbook carries.
+    fn workbook(cells: u32, fillers: u32, filler_bytes: usize) -> Vec<u8> {
+        let mut sheet = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        for row in 1..=cells {
+            sheet.push_str(&format!(r#"<row r="{row}"><c r="A{row}"><v>{row}</v></c></row>"#));
+        }
+        sheet.push_str("</sheetData></worksheet>");
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        {
+            let mut add = |name: &str, body: &[u8]| {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(body).unwrap();
+            };
+            add("[Content_Types].xml", br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#);
+            add("_rels/.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#);
+            add("xl/workbook.xml", br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#);
+            add("xl/_rels/workbook.xml.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#);
+            add("xl/styles.xml", br#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><name val="Aptos"/><sz val="11"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>"#);
+            add("xl/worksheets/sheet1.xml", sheet.as_bytes());
+            // Incompressible bodies, so a reintroduced inflate-and-re-deflate pass costs
+            // real time instead of hiding behind a trivially compressible fixture.
+            let mut state = 0x2545_f491_4f6c_dd1du64;
+            let mut body = vec![0u8; filler_bytes];
+            for index in 0..fillers {
+                for byte in body.iter_mut() {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    *byte = (state >> 24) as u8;
+                }
+                add(&format!("custom/blob{index}.bin"), &body);
+            }
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn placements(count: u32) -> Vec<XlsxImagePlacement> {
+        (0..count)
+            .map(|index| XlsxImagePlacement {
+                row_index: index,
+                column_index: 1,
+                bytes: format!("png-payload-{index}").into_bytes(),
+                extension: "png".into(),
+            })
+            .collect()
+    }
+
+    /// Styling one cell must cost one archive pass, whatever else the package holds.
+    ///
+    /// The old shape opened the archive seven times, re-deflated every untouched part
+    /// on three of them and ran a full semantic parse, so its cost tracked package
+    /// size rather than the one cell being styled.
+    #[test]
+    fn styling_one_cell_costs_one_archive_pass_not_seven() {
+        let bytes = workbook(64, 40, 64 * 1024);
+        assert!(
+            bytes.len() > 2_000_000,
+            "fixture must be large enough to expose re-deflation, got {} bytes",
+            bytes.len()
+        );
+        let baseline_bytes = bytes.clone();
+        let baseline = fastest("raw archive pass", 3, move || {
+            commit_archive_raw(&baseline_bytes, &BTreeMap::new(), &[]).unwrap();
+        });
+        let elapsed = fastest("style one cell", 3, move || {
+            let (_, ledger) =
+                xlsx_style_cell_at(&bytes, &sheet_locator(), "A9", Some("FFFFCC00"), true).unwrap();
+            assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 2);
+        });
+        assert!(elapsed < BUDGET, "styling one cell took {elapsed:?}, budget {BUDGET:?}");
+        assert!(
+            elapsed < baseline * 8,
+            "styling one cell took {elapsed:?}; one raw archive pass of the same \
+             package is {baseline:?}, so untouched parts are being reprocessed"
+        );
+    }
+
+    /// Cost grows with the worksheet's real cells, never with grid size or package bulk.
+    #[test]
+    fn styling_scales_linearly_with_worksheet_cells() {
+        let measure = |cells: u32, label: &'static str| {
+            let bytes = workbook(cells, 4, 4 * 1024);
+            fastest(label, 3, move || {
+                xlsx_style_cell_at(&bytes, &sheet_locator(), "A9", Some("FFFFCC00"), true).unwrap();
+            })
+        };
+        let small = measure(2_000, "style in 2k-cell worksheet");
+        let large = measure(8_000, "style in 8k-cell worksheet");
+        assert!(large < BUDGET, "8k-cell worksheet took {large:?}, budget {BUDGET:?}");
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+        assert!(
+            ratio < 8.0,
+            "4x the cells cost {ratio:.1}x the time ({small:?} then {large:?}), \
+             which is worse than linear in real content"
+        );
+    }
+
+    /// Adding N images must commit the archive once, not once per image.
+    ///
+    /// The old shape ran N+7 full zip round trips, so a 32-image run paid roughly
+    /// five times a 1-image run. One commit makes the two runs the same price.
+    #[test]
+    fn many_images_commit_the_archive_once() {
+        let bytes = workbook(64, 40, 64 * 1024);
+        let measure = |count: u32, label: &'static str| {
+            let bytes = bytes.clone();
+            fastest(label, 3, move || {
+                let (output, _) =
+                    xlsx_set_sheet_images(&bytes, &sheet_locator(), &placements(count)).unwrap();
+                let parts = archive_parts(&output).unwrap();
+                for index in 0..count {
+                    assert!(parts.contains_key(&format!("xl/media/image{}.png", index + 1)));
+                }
+            })
+        };
+        let one = measure(1, "add 1 image");
+        let many = measure(32, "add 32 images");
+        assert!(many < BUDGET, "32 images took {many:?}, budget {BUDGET:?}");
+        let growth = many.as_secs_f64() / one.as_secs_f64().max(1e-6);
+        assert!(
+            growth < 3.0,
+            "32 images cost {growth:.1}x one image ({one:?} then {many:?}), \
+             so the archive is being re-round-tripped per image"
+        );
     }
 }
 
