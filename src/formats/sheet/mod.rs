@@ -63,11 +63,6 @@ fn parse_with_source_kind(
     let sheet_metadata = workbook.sheets_metadata().to_vec();
     let xlsx_parts =
         if source_format == "xlsx" { xlsx_sheet_parts(bytes)? } else { HashMap::new() };
-    let xlsx_cells = if source_format == "xlsx" {
-        xlsx_cell_evidence(bytes, xlsx_parts.values())?
-    } else {
-        HashMap::new()
-    };
     let xlsx_styles = if source_format == "xlsx" { xlsx_styles(bytes)? } else { Vec::new() };
     let multi_sheet = sheet_names.len() > 1;
     let merged = merged_regions(&mut workbook, &sheet_names)?;
@@ -121,33 +116,49 @@ fn parse_with_source_kind(
                 data_validation_count: 0,
             }),
         });
-        if source_format == "xlsx" {
-            append_xlsx_sheet_evidence(
-                bytes,
-                xlsx_parts.get(name).map(String::as_str).unwrap_or(name),
-                sheet_index as u32,
-                &mut source,
-            )?;
-        }
+        let sheet_part = xlsx_parts.get(name).cloned().unwrap_or_else(|| name.clone());
         let range = match contained("worksheet read", || workbook.worksheet_range(name))? {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("skipping unreadable sheet {name:?}: {e}");
+            Ok(range) => Some(range),
+            Err(error) => {
+                log::warn!("skipping unreadable sheet {name:?}: {error}");
                 failed += 1;
-                continue;
+                None
             }
         };
-        let formulas =
+        // The used range is the bounding box of every cell holding a value,
+        // and the only region cell evidence covers.
+        let used = range.as_ref().filter(|range| !range.is_empty()).and_then(|range| {
+            let start = range.start()?;
+            Some((start, range.end()?))
+        });
+        // One parse of the worksheet part yields its row, column and table
+        // evidence and the style index of every cell in the used range,
+        // keyed by position. A worksheet can declare millions of
+        // styled-but-empty cells outside it, so nothing here keeps a
+        // per-cell address string and nothing indexes a cell the grid will
+        // never ask about.
+        let sheet_evidence = if source_format == "xlsx" {
+            append_xlsx_sheet_evidence(bytes, &sheet_part, sheet_index as u32, used, &mut source)?
+        } else {
+            XlsxSheetEvidence::default()
+        };
+        let native_cells = sheet_evidence.cells;
+        let Some(range) = range else { continue };
+        if range.is_empty() {
+            continue;
+        }
+        // A worksheet that declares no formula needs no formula pass over it.
+        let formulas = if sheet_evidence.declares_formulas {
             match contained("worksheet formula read", || workbook.worksheet_formula(name))? {
                 Ok(range) => Some(range),
                 Err(error) => {
                     log::warn!("formula evidence unavailable for sheet {name:?}: {error}");
                     None
                 }
-            };
-        if range.is_empty() {
-            continue;
-        }
+            }
+        } else {
+            None
+        };
         // Merged regions in range-relative coordinates: the top-left cell
         // becomes a spanning origin, the other positions are covered.
         let start = range.start().unwrap_or((0, 0));
@@ -194,18 +205,13 @@ fn parse_with_source_kind(
                     .and_then(|formulas| formulas.get_value((absolute_row, absolute_column)))
                     .filter(|formula| !formula.is_empty())
                     .cloned();
-                let address = a1_address(absolute_row, absolute_column);
-                let sheet_part = xlsx_parts.get(name).cloned().unwrap_or_else(|| name.clone());
-                let native_cell_exists =
-                    xlsx_cells.get(&sheet_part).is_some_and(|cells| cells.contains_key(&address));
-                if !matches!(data, Data::Empty) || formula.is_some() || native_cell_exists {
+                let native_cell = native_cells.get(&(absolute_row, absolute_column));
+                if !matches!(data, Data::Empty) || formula.is_some() || native_cell.is_some() {
+                    // Only a cell that earns evidence pays for its address.
+                    let address = a1_address(absolute_row, absolute_column);
                     let raw_value = raw_data(data);
                     let displayed_value = format_data(data);
-                    let style_index = xlsx_cells
-                        .get(&sheet_part)
-                        .and_then(|cells| cells.get(&address))
-                        .copied()
-                        .flatten();
+                    let style_index = native_cell.copied().flatten();
                     source.nodes.push(SourceNode {
                         locator: SourceLocator {
                             format: source_format.into(),
@@ -248,43 +254,33 @@ fn parse_with_source_kind(
                 }
             }
         }
-        if let Some(addresses) =
-            xlsx_cells.get(xlsx_parts.get(name).map(String::as_str).unwrap_or(name.as_str()))
-        {
-            for (address, style_index) in addresses {
-                let already_recorded = source.nodes.iter().any(|node| {
-                    node.locator.kind == SourceNodeKind::Cell
-                        && node.locator.part
-                            == xlsx_parts.get(name).map(String::as_str).unwrap_or(name.as_str())
-                        && node.locator.native_id.as_deref() == Some(address)
-                });
-                if already_recorded {
-                    continue;
-                }
-                let (row, column) = parse_a1_address(address)?;
-                source.nodes.push(SourceNode {
-                    locator: SourceLocator {
-                        format: source_format.into(),
-                        part: xlsx_parts.get(name).cloned().unwrap_or_else(|| name.clone()),
-                        kind: SourceNodeKind::Cell,
-                        native_id: Some(address.clone()),
-                        native_name: None,
-                        path: vec![sheet_index as u32, row, column],
-                    },
-                    text: Some(String::new()),
-                    metadata: Some(SourceMetadata::Cell(Box::new(SpreadsheetCellSource {
-                        address: address.clone(),
-                        raw_value: String::new(),
-                        displayed_value: String::new(),
-                        value_type: SpreadsheetValueType::Empty,
-                        formula: None,
-                        cached_value: None,
-                        style_index: *style_index,
-                        style: style_index
-                            .and_then(|index| xlsx_styles.get(index as usize).cloned()),
-                    }))),
-                });
-            }
+        // A cell can hold something and still fall outside the used range: a
+        // formula with no cached value reads as empty, so it never widens the
+        // range calamine reports. Those cells are addressable, and the value
+        // they would show is not known here.
+        for ((row, column), style_index) in sheet_evidence.outside_used_range {
+            let address = a1_address(row, column);
+            source.nodes.push(SourceNode {
+                locator: SourceLocator {
+                    format: source_format.into(),
+                    part: sheet_part.clone(),
+                    kind: SourceNodeKind::Cell,
+                    native_id: Some(address.clone()),
+                    native_name: None,
+                    path: vec![sheet_index as u32, row, column],
+                },
+                text: Some(String::new()),
+                metadata: Some(SourceMetadata::Cell(Box::new(SpreadsheetCellSource {
+                    address,
+                    raw_value: String::new(),
+                    displayed_value: String::new(),
+                    value_type: SpreadsheetValueType::Empty,
+                    formula: None,
+                    cached_value: None,
+                    style_index,
+                    style: style_index.and_then(|index| xlsx_styles.get(index as usize).cloned()),
+                }))),
+            });
         }
         // A spreadsheet marks no header row, so the shape of the data decides.
         let mut table = builder.finish(TableKind::Data);
@@ -323,28 +319,6 @@ fn xlsx_sheet_parts(bytes: &[u8]) -> Result<HashMap<String, String>, ConvertErro
         }
     }
     Ok(parts)
-}
-
-fn xlsx_cell_evidence<'a>(
-    bytes: &[u8],
-    parts: impl Iterator<Item = &'a String>,
-) -> Result<HashMap<String, HashMap<String, Option<u32>>>, ConvertError> {
-    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-    let mut package = Package::open(bytes)?;
-    let mut out = HashMap::new();
-    for part in parts {
-        let tree = package.required_xml_part(part)?;
-        let cells = tree
-            .descendants(MAIN, "c")
-            .filter_map(|cell| {
-                let address = cell.attr(MAIN, "r")?.to_string();
-                let style = cell.attr(MAIN, "s").and_then(|value| value.parse().ok());
-                Some((address, style))
-            })
-            .collect();
-        out.insert(part.clone(), cells);
-    }
-    Ok(out)
 }
 
 fn xlsx_styles(bytes: &[u8]) -> Result<Vec<SpreadsheetCellStyle>, ConvertError> {
@@ -421,6 +395,15 @@ fn xlsx_styles(bytes: &[u8]) -> Result<Vec<SpreadsheetCellStyle>, ConvertError> 
 
 fn xlsx_bool_attr(node: &crate::package::xml::Element, ns: &str, name: &str) -> Option<bool> {
     node.attr(ns, name).map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// The same ST_OnOff reading as [`xlsx_bool_attr`], for a streamed element.
+fn xlsx_stream_bool(
+    element: &crate::package::xml::StreamElement<'_, '_>,
+    ns: &str,
+    name: &str,
+) -> bool {
+    element.attr(ns, name).is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 fn xlsx_element_summary(node: &crate::package::xml::Element) -> String {
@@ -501,17 +484,116 @@ fn append_xlsx_workbook_evidence(bytes: &[u8], source: &mut SourceMap) -> Result
     Ok(())
 }
 
+/// What one streaming read of a worksheet part yields beyond the source
+/// nodes it appends.
+struct XlsxSheetEvidence {
+    /// Style index per native cell position inside the used range, keyed
+    /// numerically.
+    cells: HashMap<(u32, u32), Option<u32>>,
+    /// Cells that hold something - a value, an inline string or a formula -
+    /// but sit outside the used range, in document order. A cell outside the
+    /// range that holds nothing is formatting alone and is not listed: Excel
+    /// writes one for every cell a sheet has ever styled, millions of them on
+    /// a template sheet.
+    outside_used_range: Vec<((u32, u32), Option<u32>)>,
+    /// True when the part contains at least one `f` element. A container
+    /// that is not xlsx defaults to true: only this reader can answer it,
+    /// and an unanswered question is not an absence.
+    declares_formulas: bool,
+}
+
+impl Default for XlsxSheetEvidence {
+    fn default() -> Self {
+        XlsxSheetEvidence {
+            cells: HashMap::new(),
+            outside_used_range: Vec::new(),
+            declares_formulas: true,
+        }
+    }
+}
+
+/// Append one worksheet's row, column and table evidence, and return the
+/// style index of every native cell inside `used` keyed by `(row, column)`,
+/// both zero based.
+///
+/// The worksheet is read in one streaming pass. It is the only part whose
+/// element count follows the declared grid rather than the content - Excel
+/// writes a `<c>` for every cell a sheet has ever styled - so it is never
+/// held as a tree.
 fn append_xlsx_sheet_evidence(
     bytes: &[u8],
     part: &str,
     sheet_index: u32,
+    used: Option<((u32, u32), (u32, u32))>,
     source: &mut SourceMap,
-) -> Result<(), ConvertError> {
+) -> Result<XlsxSheetEvidence, ConvertError> {
     const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let mut package = Package::open(bytes)?;
-    let sheet = package.required_xml_part(part)?;
-    let protected = sheet.first_descendant(MAIN, "sheetProtection").is_some();
-    let data_validation_count = sheet.descendants(MAIN, "dataValidation").count() as u32;
+    let mut protected = false;
+    let mut declares_formulas = false;
+    let mut data_validation_count = 0u32;
+    // Numeric keys, and only the used range: a cell that exists to carry a
+    // fill colour must cost neither an owned address string nor a slot in
+    // this index.
+    let mut cells: HashMap<(u32, u32), Option<u32>> = HashMap::new();
+    let mut rows: Vec<SpreadsheetRowSource> = Vec::new();
+    let mut columns: Vec<SpreadsheetColumnSource> = Vec::new();
+    let mut outside_used_range: Vec<((u32, u32), Option<u32>)> = Vec::new();
+    // A cell outside the used range earns a place in `outside_used_range` by
+    // holding something, which shows as a child element (`v`, `is` or `f`).
+    // The stream reports element starts, so the cell waits here until either
+    // its first child arrives or the next cell begins.
+    let mut awaiting_content: Option<((u32, u32), Option<u32>)> = None;
+    crate::package::xml::for_each_element(&package.required_part(part)?, |element| {
+        if element.is(MAIN, "c") {
+            awaiting_content = None;
+            let Some((first, last)) = used else { return Ok(()) };
+            let Some(reference) = element.attr(MAIN, "r") else { return Ok(()) };
+            let Ok((row, column)) = parse_a1_address(&reference) else { return Ok(()) };
+            let style = element.attr(MAIN, "s").and_then(|value| value.parse().ok());
+            if row >= first.0 && row <= last.0 && column >= first.1 && column <= last.1 {
+                cells.insert((row, column), style);
+            } else {
+                awaiting_content = Some(((row, column), style));
+            }
+            return Ok(());
+        }
+        if let Some(cell) = awaiting_content.take()
+            && !element.is(MAIN, "row")
+        {
+            outside_used_range.push(cell);
+        }
+        if element.is(MAIN, "row") {
+            rows.push(SpreadsheetRowSource {
+                row: element.attr(MAIN, "r").and_then(|value| value.parse().ok()).unwrap_or(0),
+                height: element.attr(MAIN, "ht").and_then(|value| value.parse().ok()),
+                hidden: xlsx_stream_bool(element, MAIN, "hidden"),
+                outline_level: element
+                    .attr(MAIN, "outlineLevel")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+            });
+        } else if element.is(MAIN, "col") {
+            let min = element.attr(MAIN, "min").and_then(|value| value.parse().ok()).unwrap_or(0);
+            columns.push(SpreadsheetColumnSource {
+                min,
+                max: element.attr(MAIN, "max").and_then(|value| value.parse().ok()).unwrap_or(min),
+                width: element.attr(MAIN, "width").and_then(|value| value.parse().ok()),
+                hidden: xlsx_stream_bool(element, MAIN, "hidden"),
+                outline_level: element
+                    .attr(MAIN, "outlineLevel")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+            });
+        } else if element.is(MAIN, "f") {
+            declares_formulas = true;
+        } else if element.is(MAIN, "sheetProtection") {
+            protected = true;
+        } else if element.is(MAIN, "dataValidation") {
+            data_validation_count += 1;
+        }
+        Ok(())
+    })?;
     if let Some(node) = source
         .nodes
         .iter_mut()
@@ -528,8 +610,8 @@ fn append_xlsx_sheet_evidence(
             *validation_count = data_validation_count;
         }
     }
-    for row in sheet.descendants(MAIN, "row") {
-        let number: u32 = row.attr(MAIN, "r").and_then(|value| value.parse().ok()).unwrap_or(0);
+    for row in rows {
+        let number = row.row;
         source.nodes.push(SourceNode {
             locator: SourceLocator {
                 format: "xlsx".into(),
@@ -540,20 +622,11 @@ fn append_xlsx_sheet_evidence(
                 path: vec![sheet_index, number.saturating_sub(1)],
             },
             text: None,
-            metadata: Some(SourceMetadata::SpreadsheetRow(SpreadsheetRowSource {
-                row: number,
-                height: row.attr(MAIN, "ht").and_then(|value| value.parse().ok()),
-                hidden: xlsx_bool_attr(row, MAIN, "hidden").unwrap_or(false),
-                outline_level: row
-                    .attr(MAIN, "outlineLevel")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0),
-            })),
+            metadata: Some(SourceMetadata::SpreadsheetRow(row)),
         });
     }
-    for (index, column) in sheet.descendants(MAIN, "col").enumerate() {
-        let min = column.attr(MAIN, "min").and_then(|value| value.parse().ok()).unwrap_or(0);
-        let max = column.attr(MAIN, "max").and_then(|value| value.parse().ok()).unwrap_or(min);
+    for (index, column) in columns.into_iter().enumerate() {
+        let (min, max) = (column.min, column.max);
         source.nodes.push(SourceNode {
             locator: SourceLocator {
                 format: "xlsx".into(),
@@ -564,16 +637,7 @@ fn append_xlsx_sheet_evidence(
                 path: vec![sheet_index, index as u32],
             },
             text: None,
-            metadata: Some(SourceMetadata::SpreadsheetColumn(SpreadsheetColumnSource {
-                min,
-                max,
-                width: column.attr(MAIN, "width").and_then(|value| value.parse().ok()),
-                hidden: xlsx_bool_attr(column, MAIN, "hidden").unwrap_or(false),
-                outline_level: column
-                    .attr(MAIN, "outlineLevel")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0),
-            })),
+            metadata: Some(SourceMetadata::SpreadsheetColumn(column)),
         });
     }
     let rels = read_rels(&mut package, &rels_part_for(part))?;
@@ -609,7 +673,7 @@ fn append_xlsx_sheet_evidence(
             }),
         });
     }
-    Ok(())
+    Ok(XlsxSheetEvidence { cells, outside_used_range, declares_formulas })
 }
 
 fn spreadsheet_visibility(visibility: SheetVisible) -> SpreadsheetSheetVisibility {
