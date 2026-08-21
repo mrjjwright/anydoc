@@ -179,20 +179,46 @@ fn rtf_inline_picture_is_retained() {
 
 /// Resource-abuse fixtures must hard-fail with `ResourceLimit` - the one
 /// class of malformed input that never converts.
+///
+/// Each fixture names the one limit it is built to cross, so a limit that
+/// silently stops binding fails here instead of quietly letting an abuse shape
+/// through on some other limit's ticket. Between them the fixtures cover every
+/// limit in `src/package/limits.rs` that an input can reach.
 #[test]
 fn abuse_fixtures_hard_fail() {
+    // fixture -> the limit its shape must cross.
+    let expected: &[(&str, &str)] = &[
+        ("zipbomb--errors.docx", "max_entry_bytes"),
+        ("imagebomb--errors.docx", "max_entry_bytes"),
+        ("nodebomb--errors.xlsx", "max_xml_nodes"),
+        ("deepxml--errors.docx", "max_xml_depth"),
+        ("deepnest--errors.ppt", "max_record_depth"),
+        ("hugerepeat--errors.ods", "max_expansion"),
+        ("hugespan--errors.ods", "max_expansion"),
+        ("emptyrowrepeat--errors.ods", "max_expansion"),
+        ("hugespan--errors.pptx", "max_expansion"),
+    ];
     let root = fixture_root().join("abuse");
     let mut files = Vec::new();
     walk(&root, &mut files);
     assert!(!files.is_empty(), "abuse fixture set is missing");
-    for path in files {
+    for path in &files {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let result = anydoc::to_markdown(&path);
-        assert!(
-            matches!(result, Err(anydoc::ConvertError::ResourceLimit { .. })),
-            "{name}: expected a ResourceLimit error, got {result:?}"
-        );
+        let result = anydoc::to_markdown(path);
+        let anydoc::ConvertError::ResourceLimit { limit, .. } = result
+            .as_ref()
+            .expect_err(&format!("{name}: expected a ResourceLimit error, got {result:?}"))
+        else {
+            panic!("{name}: expected a ResourceLimit error, got {result:?}");
+        };
+        let want = expected
+            .iter()
+            .find(|(fixture, _)| *fixture == name)
+            .unwrap_or_else(|| panic!("{name}: add this abuse fixture's expected limit"))
+            .1;
+        assert_eq!(*limit, want, "{name}: crossed the wrong limit");
     }
+    assert_eq!(files.len(), expected.len(), "an expected abuse fixture is missing");
 }
 
 /// Local-only sweep over the ~100 real-world files in `samples/` (gitignored).

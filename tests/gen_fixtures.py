@@ -1873,6 +1873,44 @@ def abuse():
         ("ppt/_rels/presentation.xml.rels", span_pres_rels),
         ("ppt/slides/slide1.xml", span_slide),
     ])
+    # S1: a worksheet that declares more XML nodes than MAX_XML_NODES while
+    # staying far below every byte cap - 6,500,000 empty cells in ~26 MiB,
+    # which zips to a few tens of KiB. The worksheet reader streams, so no
+    # byte limit can catch this shape; only the node cap can.
+    node_rows = 6_500
+    node_cols = 1_000
+    node_sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<worksheet xmlns="http://schemas.openxmlformats.org/'
+                  'spreadsheetml/2006/main"><sheetData>'
+                  + "".join(f'<row r="{r}">' + "<c/>" * node_cols + "</row>"
+                            for r in range(1, node_rows + 1))
+                  + "</sheetData></worksheet>")
+    node_ct = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"""
+    node_root_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"""
+    node_workbook = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Nodes" sheetId="1" r:id="rId1"/></sheets></workbook>"""
+    node_wb_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"""
+    write_zip(a / "nodebomb--errors.xlsx", [
+        ("[Content_Types].xml", node_ct),
+        ("_rels/.rels", node_root_rels),
+        ("xl/workbook.xml", node_workbook),
+        ("xl/_rels/workbook.xml.rels", node_wb_rels),
+        ("xl/worksheets/sheet1.xml", node_sheet),
+    ])
 
 
 # ---------------------------------------------------------------------------
