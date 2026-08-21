@@ -22,8 +22,39 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     Ok(parse_with_source(bytes)?.document)
 }
 
+/// Markup facts no normalized document carries: revision markers, hidden
+/// runs and comment entries. Counted during the parse the conversion already
+/// does, so a caller never opens or parses the package a second time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawCounts {
+    /// `w:ins`, `w:del`, `w:moveFrom` and `w:moveTo` markers in the main part.
+    pub tracked_changes: u32,
+    /// Runs in the main part whose `w:rPr` contains `w:vanish`.
+    pub hidden_runs: u32,
+    /// `w:comment` entries in the related comments part.
+    pub comments: u32,
+}
+
+/// Whether a run carries `w:vanish`: hidden from the reading flow.
+fn is_hidden_run(run: &crate::package::xml::Element) -> bool {
+    run.find(ns::W, "rPr").and_then(|pr| pr.find(ns::W, "vanish")).is_some()
+}
+
 /// Parse DOCX content and retain paragraph and run source identities.
 pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertError> {
+    parse_inner(bytes, false).map(|(document, _)| document)
+}
+
+/// [`parse_with_source`] plus the raw markup counters, from the same parse.
+pub fn parse_with_counts(bytes: &[u8]) -> Result<(DocumentWithSource, RawCounts), ConvertError> {
+    parse_inner(bytes, true)
+}
+
+fn parse_inner(
+    bytes: &[u8],
+    wants_counts: bool,
+) -> Result<(DocumentWithSource, RawCounts), ConvertError> {
+    let mut counts = RawCounts::default();
     let pkg = match Package::open(bytes) {
         Ok(p) => p,
         Err(e) => return Err(crate::package::archive::probe_ole(bytes).unwrap_or(e)),
@@ -56,6 +87,20 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
     };
 
     let doc_tree = pkg.borrow_mut().required_xml_part(&main_part)?;
+    if wants_counts {
+        // One walk answers every markup counter: five separate descendant
+        // scans of the same tree cost five times as much.
+        for elem in doc_tree.descendant_elems() {
+            if elem.ns.as_deref() != Some(ns::W) {
+                continue;
+            }
+            match elem.local.as_str() {
+                "ins" | "del" | "moveFrom" | "moveTo" => counts.tracked_changes += 1,
+                "r" if is_hidden_run(elem) => counts.hidden_runs += 1,
+                _ => {}
+            }
+        }
+    }
     let body = doc_tree
         .find(ns::W, "document")
         .and_then(|d| d.find(ns::W, "body"))
@@ -120,6 +165,9 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
     if let Some(tree) = pkg.borrow_mut().optional_xml_part(&comments_part)?
         && let Some(root) = tree.find(ns::W, "comments")
     {
+        if wants_counts {
+            counts.comments = root.descendants(ns::W, "comment").count() as u32;
+        }
         source.borrow_mut().native(
             &comments_part,
             crate::model::SourceNodeKind::PackagePart,
@@ -212,7 +260,7 @@ pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertErro
 
     let assets = std::mem::take(&mut assets.borrow_mut().assets);
     let source = std::mem::take(&mut source.borrow_mut().map);
-    Ok(DocumentWithSource { document: Document { blocks, notes, assets }, source })
+    Ok((DocumentWithSource { document: Document { blocks, notes, assets }, source }, counts))
 }
 
 pub fn no_op(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {

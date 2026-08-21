@@ -3,10 +3,46 @@
 use crate::error::ConvertError;
 use crate::{Format, to_document_with_source};
 use regex::Regex;
+use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
 use std::io::{Cursor, Write};
 
 fn escape(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Append `value` XML-escaped, without an intermediate `String`.
+fn push_escaped(out: &mut String, value: &str) {
+    let mut rest = value;
+    while let Some(index) = rest.find(['&', '<', '>']) {
+        out.push_str(&rest[..index]);
+        out.push_str(match rest.as_bytes()[index] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        rest = &rest[index + 1..];
+    }
+    out.push_str(rest);
+}
+
+/// What a font name alone decides about a span: emphasis hints in the name
+/// and the name's escaped form. Resolved once per distinct name.
+struct FontFacts {
+    bold: bool,
+    italic: bool,
+    escaped: String,
+}
+
+impl FontFacts {
+    fn of(font: &str) -> FontFacts {
+        let lower = font.to_ascii_lowercase();
+        FontFacts {
+            bold: lower.contains("bold"),
+            italic: lower.contains("italic") || lower.contains("oblique"),
+            escaped: escape(font),
+        }
+    }
 }
 
 fn package(parts: &[(&str, Vec<u8>)]) -> Result<Vec<u8>, ConvertError> {
@@ -225,36 +261,39 @@ pub fn docx_create_positioned_dump(dump: &str) -> Result<Vec<u8>, ConvertError> 
     }
 
     let mut body = String::new();
+    // A page uses a handful of fonts across thousands of spans, so the font
+    // name's emphasis hints and its escaped form are resolved once per
+    // distinct name rather than once per span.
+    let mut font_facts: HashMap<&str, FontFacts> = HashMap::new();
     for (page_index, page) in pages.iter().enumerate() {
         for line in &page.lines {
             if line.spans.iter().all(|span| span.text.is_empty()) {
                 continue;
             }
             let width = line.x1.saturating_sub(line.x0).max(1) * 20;
-            body.push_str(&format!(
+            let _ = write!(
+                body,
                 r#"<w:p><w:pPr><w:framePr w:x="{}" w:y="{}" w:w="{width}" w:hAnchor="page" w:vAnchor="page" w:hRule="auto" w:wrap="notBeside" w:hSpace="0" w:vSpace="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>"#,
                 line.x0 * 20,
                 line.y0 * 20
-            ));
+            );
             for span in &line.spans {
                 if span.text.is_empty() {
                     continue;
                 }
                 let half_points = (span.size * 2.0) as u32;
-                let bold = span.font.to_ascii_lowercase().contains("bold") || span.flags & 16 != 0;
-                let italic = span.font.to_ascii_lowercase().contains("italic")
-                    || span.font.to_ascii_lowercase().contains("oblique")
-                    || span.flags & 2 != 0;
+                let facts = font_facts
+                    .entry(span.font.as_str())
+                    .or_insert_with(|| FontFacts::of(&span.font));
+                let bold = facts.bold || span.flags & 16 != 0;
+                let italic = facts.italic || span.flags & 2 != 0;
                 body.push_str("<w:r><w:rPr>");
                 if !span.font.is_empty() {
-                    body.push_str(&format!(
-                        r#"<w:rFonts w:ascii="{}" w:hAnsi="{}"/>"#,
-                        escape(&span.font),
-                        escape(&span.font)
-                    ));
+                    let escaped = facts.escaped.as_str();
+                    let _ = write!(body, r#"<w:rFonts w:ascii="{escaped}" w:hAnsi="{escaped}"/>"#);
                 }
                 if half_points > 0 {
-                    body.push_str(&format!(r#"<w:sz w:val="{half_points}"/>"#));
+                    let _ = write!(body, r#"<w:sz w:val="{half_points}"/>"#);
                 }
                 if bold {
                     body.push_str("<w:b/>");
@@ -263,12 +302,11 @@ pub fn docx_create_positioned_dump(dump: &str) -> Result<Vec<u8>, ConvertError> 
                     body.push_str("<w:i/>");
                 }
                 if span.color != "000000" {
-                    body.push_str(&format!(r#"<w:color w:val="{}"/>"#, span.color));
+                    let _ = write!(body, r#"<w:color w:val="{}"/>"#, span.color);
                 }
-                body.push_str(&format!(
-                    r#"</w:rPr><w:t xml:space="preserve">{}</w:t></w:r>"#,
-                    escape(&span.text)
-                ));
+                body.push_str(r#"</w:rPr><w:t xml:space="preserve">"#);
+                push_escaped(&mut body, &span.text);
+                body.push_str("</w:t></w:r>");
             }
             body.push_str("</w:p>");
         }

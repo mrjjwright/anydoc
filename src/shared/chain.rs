@@ -3,7 +3,7 @@
 //! weakens resource safety.
 
 use crate::error::ConvertError;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Style id -> (definition, parent style id).
 pub struct StyleChains<'a, D> {
@@ -25,18 +25,30 @@ impl<'a, D> StyleChains<'a, D> {
         self.raw.get(id).map(|(d, _)| *d)
     }
 
+    /// The interned key for a style id, usable as a borrow-free memo key.
+    /// `None` when nothing defines the id.
+    pub fn key(&self, id: &str) -> Option<&'a str> {
+        self.raw.get_key_value(id).map(|(k, _)| *k)
+    }
+
     /// Walk a chain child-to-root, visiting each definition until `visit`
     /// returns `Some`. Unknown ids end the walk (a dangling reference is
     /// producer sloppiness, not fatal); a cycle hard-fails.
+    ///
+    /// A cycle is detected by the step bound rather than a visited set: an
+    /// acyclic chain cannot visit more definitions than the table holds, so
+    /// the walk allocates nothing.
     pub fn walk<T>(
         &self,
         id: &str,
         mut visit: impl FnMut(&'a D) -> Option<T>,
     ) -> Result<Option<T>, ConvertError> {
-        let mut visited: HashSet<&str> = HashSet::new();
+        let limit = self.raw.len();
+        let mut steps = 0usize;
         let mut cursor = self.raw.get_key_value(id).map(|(k, _)| *k);
         while let Some(current) = cursor {
-            if !visited.insert(current) {
+            steps += 1;
+            if steps > limit {
                 return Err(ConvertError::malformed(format!(
                     "style inheritance cycle at {current:?}"
                 )));

@@ -1,8 +1,6 @@
 //! Convenience projections used by Glinda's Word callers.
 
 use crate::model::{Block, CellSlot, Inline, LinkTarget, SourceNodeKind, inlines_to_plain_text};
-use crate::package::Package;
-use crate::package::xml::ns;
 use crate::{ConvertError, Format, to_document_with_source};
 
 /// One Heading 1 section and the number of following blocks it owns.
@@ -138,7 +136,9 @@ pub struct DocxPackageInspect {
 
 /// Inspect DOCX paragraphs, hyperlinks, revisions, comments and hidden runs.
 pub fn docx_inspect_package(bytes: &[u8]) -> Result<DocxPackageInspect, ConvertError> {
-    let parsed = to_document_with_source(bytes, Format::Docx)?;
+    // One archive open, one parse of each part, one walk: the markup
+    // counters ride along with the conversion that already reads them.
+    let (parsed, counts) = crate::formats::docx::parse_with_counts(bytes)?;
     let paragraphs = parsed
         .source
         .nodes
@@ -147,31 +147,12 @@ pub fn docx_inspect_package(bytes: &[u8]) -> Result<DocxPackageInspect, ConvertE
         .count() as u32;
     let mut links = Vec::new();
     links_in_blocks(&parsed.document.blocks, &mut links);
-    let mut pkg = Package::open(bytes)
-        .map_err(|error| crate::package::archive::probe_ole(bytes).unwrap_or(error))?;
-    let document = pkg.required_xml_part("word/document.xml")?;
-    let tracked_changes = [
-        document.descendants(ns::W, "ins").count(),
-        document.descendants(ns::W, "del").count(),
-        document.descendants(ns::W, "moveFrom").count(),
-        document.descendants(ns::W, "moveTo").count(),
-    ]
-    .into_iter()
-    .sum::<usize>() as u32;
-    let hidden_runs = document
-        .descendants(ns::W, "r")
-        .filter(|run| run.find(ns::W, "rPr").and_then(|pr| pr.find(ns::W, "vanish")).is_some())
-        .count() as u32;
-    let comments = pkg
-        .optional_xml_part("word/comments.xml")?
-        .map(|tree| tree.descendants(ns::W, "comment").count() as u32)
-        .unwrap_or(0);
     Ok(DocxPackageInspect {
         paragraphs,
         hyperlinks: links.len() as u32,
-        tracked_changes,
-        comments,
-        hidden_runs,
+        tracked_changes: counts.tracked_changes,
+        comments: counts.comments,
+        hidden_runs: counts.hidden_runs,
     })
 }
 

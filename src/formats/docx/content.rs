@@ -88,17 +88,40 @@ impl<'a, 'b> Ctx<'a, 'b> {
     }
 }
 
+/// The ordinal counter for `index` in a per-part counter vector.
+fn slot(counters: &mut Vec<u32>, index: usize) -> &mut u32 {
+    if counters.len() <= index {
+        counters.resize(index + 1, 0);
+    }
+    &mut counters[index]
+}
+
 #[derive(Default)]
 pub(super) struct DocxSource {
     pub map: SourceMap,
-    next_paragraph: HashMap<String, u32>,
-    next_run: HashMap<(String, u32), u32>,
-    next_table: HashMap<String, u32>,
-    next_image: HashMap<(String, u32), u32>,
-    content_offset: HashMap<(String, u32), u32>,
+    /// Part path -> a small part index. A document touches a handful of
+    /// parts, so every hot counter keys by that index and no per-paragraph,
+    /// per-run or per-image `String` is allocated.
+    part_index: HashMap<String, u32>,
+    next_paragraph: Vec<u32>,
+    next_table: Vec<u32>,
+    next_unknown: Vec<u32>,
+    next_run: HashMap<(u32, u32), u32>,
+    next_image: HashMap<(u32, u32), u32>,
+    content_offset: HashMap<(u32, u32), u32>,
 }
 
 impl DocxSource {
+    /// The part's index, allocating its path only the first time it is seen.
+    fn part_id(&mut self, part: &str) -> usize {
+        if let Some(id) = self.part_index.get(part) {
+            return *id as usize;
+        }
+        let id = self.part_index.len() as u32;
+        self.part_index.insert(part.to_string(), id);
+        id as usize
+    }
+
     pub(super) fn native(
         &mut self,
         part: &str,
@@ -121,6 +144,15 @@ impl DocxSource {
         });
     }
 
+    /// Record an unrecognised body-level element. Its ordinal comes from a
+    /// per-part counter, never from rescanning the nodes already recorded.
+    fn unknown(&mut self, part: &str, element: NativeElement) {
+        let part_id = self.part_id(part);
+        let ordinal = *slot(&mut self.next_unknown, part_id);
+        self.next_unknown[part_id] = ordinal + 1;
+        self.native(part, SourceNodeKind::Unknown, None, vec![ordinal], element);
+    }
+
     pub(super) fn package_loss(&mut self, part: &str, kind: SourceLossKind, feature: &str) {
         self.map.losses.push(SourceLoss {
             owner: Some(SourceLocator {
@@ -141,16 +173,17 @@ impl DocxSource {
         native_id: Option<String>,
         properties: Option<NativeElement>,
     ) -> SourceLocator {
-        let ordinal = self.next_paragraph.entry(part.to_string()).or_default();
+        let part_id = self.part_id(part);
+        let ordinal = *slot(&mut self.next_paragraph, part_id);
         let locator = SourceLocator {
             format: "docx".into(),
             part: part.to_string(),
             kind: SourceNodeKind::Paragraph,
             native_id,
             native_name: None,
-            path: vec![*ordinal],
+            path: vec![ordinal],
         };
-        *ordinal += 1;
+        self.next_paragraph[part_id] = ordinal + 1;
         self.map.nodes.push(SourceNode {
             locator: locator.clone(),
             text: None,
@@ -166,7 +199,7 @@ impl DocxSource {
         properties: Option<NativeElement>,
     ) -> SourceLocator {
         let paragraph_ordinal = paragraph.path[0];
-        let key = (paragraph.part.clone(), paragraph_ordinal);
+        let key = (self.part_id(&paragraph.part) as u32, paragraph_ordinal);
         let ordinal = self.next_run.entry(key).or_default();
         let locator = SourceLocator {
             format: "docx".into(),
@@ -194,16 +227,17 @@ impl DocxSource {
     }
 
     fn table(&mut self, part: &str) -> SourceLocator {
-        let ordinal = self.next_table.entry(part.to_string()).or_default();
+        let part_id = self.part_id(part);
+        let ordinal = *slot(&mut self.next_table, part_id);
         let locator = SourceLocator {
             format: "docx".into(),
             part: part.to_string(),
             kind: SourceNodeKind::Table,
             native_id: None,
             native_name: None,
-            path: vec![*ordinal],
+            path: vec![ordinal],
         };
-        *ordinal += 1;
+        self.next_table[part_id] = ordinal + 1;
         self.map.nodes.push(SourceNode { locator: locator.clone(), text: None, metadata: None });
         locator
     }
@@ -229,7 +263,7 @@ impl DocxSource {
         relationship_id: &str,
         media_part: Option<String>,
     ) {
-        let key = (paragraph.part.clone(), paragraph.path[0]);
+        let key = (self.part_id(&paragraph.part) as u32, paragraph.path[0]);
         let ordinal = self.next_image.entry(key).or_default();
         self.map.nodes.push(SourceNode {
             locator: SourceLocator {
@@ -250,7 +284,7 @@ impl DocxSource {
     }
 
     fn direct_text(&mut self, paragraph: &SourceLocator, source: SourceLocator, text: &str) {
-        let key = (paragraph.part.clone(), paragraph.path[0]);
+        let key = (self.part_id(&paragraph.part) as u32, paragraph.path[0]);
         let start = self.content_offset.entry(key).or_default();
         let end = *start + text.len() as u32;
         self.map.projections.push(TextProjection {
@@ -266,7 +300,7 @@ impl DocxSource {
     }
 
     fn advance_unmapped(&mut self, paragraph: &SourceLocator, bytes: u32) {
-        let key = (paragraph.part.clone(), paragraph.path[0]);
+        let key = (self.part_id(&paragraph.part) as u32, paragraph.path[0]);
         *self.content_offset.entry(key).or_default() += bytes;
     }
 
@@ -277,11 +311,9 @@ impl DocxSource {
         text: &str,
         kind: SyntheticTextKind,
     ) {
+        let key = (self.part_id(&paragraph.part) as u32, paragraph.path[0]);
         let start = match role {
-            NormalizedTextRole::Content => {
-                let key = (paragraph.part.clone(), paragraph.path[0]);
-                *self.content_offset.entry(key).or_default()
-            }
+            NormalizedTextRole::Content => *self.content_offset.entry(key).or_default(),
             NormalizedTextRole::ListLabel => 0,
         };
         let end = start + text.len() as u32;
@@ -290,7 +322,6 @@ impl DocxSource {
             origin: ProjectionOrigin::Synthetic { kind },
         });
         if role == NormalizedTextRole::Content {
-            let key = (paragraph.part.clone(), paragraph.path[0]);
             self.content_offset.insert(key, end);
         }
     }
@@ -381,24 +412,7 @@ fn collect_blocks(
             "customXml" => collect_blocks(child, ctx, blocks, runs)?,
             "sectPr" => {}
             _ => {
-                let index = ctx
-                    .source
-                    .borrow()
-                    .map
-                    .nodes
-                    .iter()
-                    .filter(|node| {
-                        node.locator.part == ctx.base_part
-                            && node.locator.kind == SourceNodeKind::Unknown
-                    })
-                    .count() as u32;
-                ctx.source.borrow_mut().native(
-                    &ctx.base_part,
-                    SourceNodeKind::Unknown,
-                    None,
-                    vec![index],
-                    native_element(child),
-                );
+                ctx.source.borrow_mut().unknown(&ctx.base_part, native_element(child));
                 ctx.source.borrow_mut().package_loss(
                     &ctx.base_part,
                     SourceLossKind::Skipped,
