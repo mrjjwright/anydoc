@@ -272,6 +272,133 @@ pub fn parse_xml(bytes: &[u8]) -> Result<Element, ConvertError> {
     Ok(root)
 }
 
+/// One element of a streamed part: its resolved name, plus attributes read on
+/// demand. There are no children and no allocation per element.
+pub struct StreamElement<'a, 'r> {
+    ns: Option<&'a [u8]>,
+    local: &'a [u8],
+    start: &'a BytesStart<'a>,
+    reader: &'r NsReader<&'a [u8]>,
+}
+
+impl<'a> StreamElement<'a, '_> {
+    pub fn is(&self, ns: &str, local: &str) -> bool {
+        self.local == local.as_bytes() && self.ns == Some(ns.as_bytes())
+    }
+
+    /// Same-vocabulary attribute lookup, with the same qualified-then-
+    /// unqualified rule as [`Element::attr`].
+    pub fn attr(&self, ns: &str, local: &str) -> Option<String> {
+        let mut unqualified = None;
+        for attr in self.start.attributes().flatten() {
+            let (res, alocal) = self.reader.resolver().resolve_attribute(attr.key);
+            if alocal.as_ref() != local.as_bytes() {
+                continue;
+            }
+            let value = || {
+                attr.decoded_and_normalized_value(
+                    quick_xml::XmlVersion::Implicit1_0,
+                    self.reader.decoder(),
+                )
+                .map(|value| value.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned())
+            };
+            match res {
+                ResolveResult::Bound(namespace) if namespace.as_ref() == ns.as_bytes() => {
+                    return Some(value());
+                }
+                ResolveResult::Unbound => unqualified = Some(value()),
+                _ => {}
+            }
+        }
+        unqualified
+    }
+}
+
+/// Visit every element of an XML part in document order without building a
+/// tree, under the same name resolution and the same node and depth caps as
+/// [`parse_xml`]. For parts whose element count scales with a declared grid
+/// rather than with content - a worksheet writes one element per cell it has
+/// ever styled, so millions of them carry no value - a tree costs orders of
+/// magnitude more memory and time than the evidence it yields.
+pub fn for_each_element(
+    bytes: &[u8],
+    mut visit: impl FnMut(&StreamElement<'_, '_>) -> Result<(), ConvertError>,
+) -> Result<(), ConvertError> {
+    let utf8 = to_utf8(bytes);
+    let mut reader = NsReader::from_reader(utf8.as_ref());
+    reader.config_mut().check_end_names = false;
+    let mut nodes: usize = 0;
+    let mut depth: usize = 0;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed(format!("unparseable xml: {e}")))?;
+        let start = match &event {
+            Event::Start(start) => {
+                if depth >= limits::MAX_XML_DEPTH {
+                    return Err(ConvertError::ResourceLimit {
+                        limit: "max_xml_depth",
+                        detail: format!("element nesting exceeds {}", limits::MAX_XML_DEPTH),
+                    });
+                }
+                depth += 1;
+                bump_nodes(&mut nodes)?;
+                Some(start)
+            }
+            Event::Empty(start) => {
+                bump_nodes(&mut nodes)?;
+                Some(start)
+            }
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                bump_nodes(&mut nodes)?;
+                None
+            }
+            Event::Eof => break,
+            _ => None,
+        };
+        if let Some(start) = start {
+            let (res, local) = reader.resolver().resolve_element(start.name());
+            let ns = match res {
+                ResolveResult::Bound(namespace) => Some(namespace.into_inner()),
+                _ => None,
+            };
+            visit(&StreamElement { ns, local: local.into_inner(), start, reader: &reader })?;
+        }
+    }
+    Ok(())
+}
+
+/// The resolved namespace URI of a part's root element, read from the first
+/// start tag and normalized like [`parse_xml`] would. Format detection needs
+/// the root element's identity and nothing else, and the frontend it hands the
+/// document to opens and parses that same part immediately afterwards; a tree
+/// built here is decompressed and parsed twice for one namespace.
+pub fn root_element_ns(bytes: &[u8]) -> Option<String> {
+    let utf8 = to_utf8(bytes);
+    let mut reader = NsReader::from_reader(utf8.as_ref());
+    reader.config_mut().check_end_names = false;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(start) | Event::Empty(start) => {
+                let ResolveResult::Bound(namespace) =
+                    reader.resolver().resolve_element(start.name()).0
+                else {
+                    return None;
+                };
+                let raw = String::from_utf8_lossy(namespace.as_ref()).into_owned();
+                return Some(normalize_ooxml_uri(&raw).unwrap_or(raw));
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
 /// Transcode an XML part to UTF-8 based on its BOM or encoding declaration.
 fn to_utf8(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     use std::borrow::Cow;

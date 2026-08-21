@@ -95,6 +95,14 @@ impl<'a> Package<'a> {
         self.zip.index_for_name(name.trim_start_matches('/')).is_some()
     }
 
+    /// Every entry's archive index and name, in archive order, without
+    /// reading or budget-charging any of them. The central directory is
+    /// already parsed and indexed here; opening a second `ZipArchive` over
+    /// the same bytes just to enumerate parts parses it again.
+    pub fn part_names(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.zip.file_names().enumerate()
+    }
+
     pub fn required_part(&mut self, name: &str) -> Result<Rc<[u8]>, ConvertError> {
         self.part(name)?.ok_or_else(|| ConvertError::MissingPart { part: name.to_string() })
     }
