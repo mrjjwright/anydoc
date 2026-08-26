@@ -48,6 +48,9 @@ export interface BatchEdit {
   locator?: SourceLocator
   locators?: Array<SourceLocator>
   text?: string
+  original?: string
+  author?: string
+  date?: string
   lines?: Array<string>
   level?: number
   hidden?: boolean
@@ -140,6 +143,8 @@ export interface DocumentWithSource {
   losses: Array<SourceLoss>
 }
 
+export declare function docxAcceptAllTrackedChanges(bytes: Uint8Array): Uint8Array
+
 /** Create the DOCX family Glinda builds from scratch. */
 export declare function docxCreate(blocks: Array<DocxCreateBlock>): Uint8Array
 
@@ -218,6 +223,8 @@ export interface DocxPackageInspect {
   hiddenRuns: number
 }
 
+export declare function docxRejectAllTrackedChanges(bytes: Uint8Array): Uint8Array
+
 export declare function docxReplaceImage(bytes: Uint8Array, locator: SourceLocator, replacement: Uint8Array): Uint8Array
 
 export declare function docxReplaceParagraphMarked(bytes: Uint8Array, locator: SourceLocator, text: string): Uint8Array
@@ -227,6 +234,8 @@ export declare function docxReplaceRunText(bytes: Uint8Array, locator: SourceLoc
 export declare function docxSetParagraphLevel(bytes: Uint8Array, locator: SourceLocator, level: number): Uint8Array
 
 export declare function docxSplitImagesIntoPages(bytes: Uint8Array): DocxImagePaginationResult
+
+export declare function docxTrackParagraphReplacement(bytes: Uint8Array, locator: SourceLocator, original: string, replacement: string, author: string, date: string): Uint8Array
 
 /**
  * Input format, named after the extension that identifies it. Container

@@ -401,6 +401,9 @@ pub struct BatchEdit {
     pub locator: Option<SourceLocator>,
     pub locators: Option<Vec<SourceLocator>>,
     pub text: Option<String>,
+    pub original: Option<String>,
+    pub author: Option<String>,
+    pub date: Option<String>,
     pub lines: Option<Vec<String>>,
     pub level: Option<u32>,
     pub hidden: Option<bool>,
@@ -1396,6 +1399,37 @@ pub fn docx_replace_paragraph_marked(
 }
 
 #[napi]
+pub fn docx_track_paragraph_replacement(
+    bytes: Uint8Array,
+    locator: SourceLocator,
+    original: String,
+    replacement: String,
+    author: String,
+    date: String,
+) -> Result<Uint8Array> {
+    anydoc::docx_track_paragraph_replacement(
+        &bytes,
+        &locator.try_into()?,
+        &original,
+        &replacement,
+        &author,
+        &date,
+    )
+    .map(Into::into)
+    .map_err(native_error)
+}
+
+#[napi]
+pub fn docx_accept_all_tracked_changes(bytes: Uint8Array) -> Result<Uint8Array> {
+    anydoc::docx_accept_all_tracked_changes(&bytes).map(Into::into).map_err(native_error)
+}
+
+#[napi]
+pub fn docx_reject_all_tracked_changes(bytes: Uint8Array) -> Result<Uint8Array> {
+    anydoc::docx_reject_all_tracked_changes(&bytes).map(Into::into).map_err(native_error)
+}
+
+#[napi]
 pub fn docx_delete_paragraph(bytes: Uint8Array, locator: SourceLocator) -> Result<Uint8Array> {
     anydoc::docx_delete_paragraph(&bytes, &locator.try_into()?)
         .map(Into::into)
@@ -2332,6 +2366,21 @@ fn apply_edits_bytes(
                 &required(edit.text, "text", &operation)?,
             )
             .map_err(native_error)?,
+            "docxTrackParagraphReplacement" => anydoc::docx_track_paragraph_replacement(
+                &current,
+                &locator()?,
+                &required(edit.original, "original", &operation)?,
+                &required(edit.text, "text", &operation)?,
+                &required(edit.author, "author", &operation)?,
+                &required(edit.date, "date", &operation)?,
+            )
+            .map_err(native_error)?,
+            "docxAcceptAllTrackedChanges" => {
+                anydoc::docx_accept_all_tracked_changes(&current).map_err(native_error)?
+            }
+            "docxRejectAllTrackedChanges" => {
+                anydoc::docx_reject_all_tracked_changes(&current).map_err(native_error)?
+            }
             "docxDeleteParagraph" => {
                 anydoc::docx_delete_paragraph(&current, &locator()?).map_err(native_error)?
             }

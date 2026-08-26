@@ -162,6 +162,248 @@ pub(super) fn replace_paragraph_marked(
     Ok(edited)
 }
 
+/// Replace one exact stretch of paragraph text and record the change in native
+/// WordprocessingML revision markup.
+pub(super) fn track_paragraph_replacement(
+    bytes: &[u8],
+    locator: &SourceLocator,
+    original: &str,
+    replacement: &str,
+    author: &str,
+    date: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    validate_paragraph_locator(locator)?;
+    if original.is_empty() {
+        return Err(ConvertError::Unsupported("tracked replacement text cannot be empty".into()));
+    }
+    if author.trim().is_empty() {
+        return Err(ConvertError::Unsupported("tracked replacement author cannot be empty".into()));
+    }
+    if date.trim().is_empty() {
+        return Err(ConvertError::Unsupported("tracked replacement date cannot be empty".into()));
+    }
+
+    let edited = track_replacement_package(bytes, locator, original, replacement, author, date)?;
+    super::parse(&edited)?;
+    Ok(edited)
+}
+
+/// Accept every native insertion and deletion in all WordprocessingML story
+/// parts. Untouched archive entries are copied byte-for-byte.
+pub(super) fn accept_all_tracked_changes(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    resolve_all_tracked_changes(bytes, true)
+}
+
+/// Reject every native insertion and deletion in all WordprocessingML story
+/// parts. Untouched archive entries are copied byte-for-byte.
+pub(super) fn reject_all_tracked_changes(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    resolve_all_tracked_changes(bytes, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_replacement_package(
+    bytes: &[u8],
+    locator: &SourceLocator,
+    original: &str,
+    replacement: &str,
+    author: &str,
+    date: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    const SETTINGS: &str = "word/settings.xml";
+    const TYPES: &str = "[Content_Types].xml";
+    let rels_name = crate::package::relationships::rels_part_for(&locator.part);
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| ConvertError::malformed(format!("not a readable zip archive: {e}")))?;
+    let mut target = None;
+    let mut settings = None;
+    let mut rels = None;
+    let mut types = None;
+    let mut next_id = 0u64;
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(|e| ConvertError::Malformed {
+            part: None,
+            detail: format!("unreadable archive entry {index}: {e}"),
+        })?;
+        let name = file.name().to_string();
+        if name != locator.part
+            && name != SETTINGS
+            && name != rels_name
+            && name != TYPES
+            && !name.ends_with(".xml")
+        {
+            continue;
+        }
+        let mut value = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut value).map_err(|e| {
+            ConvertError::malformed_part(name.clone(), format!("unreadable archive entry: {e}"))
+        })?;
+        if name.ends_with(".xml") {
+            next_id = next_id.max(next_revision_id_in_xml(&value, &name)?);
+        }
+        if name == locator.part {
+            target = Some(value);
+        } else if name == SETTINGS {
+            settings = Some(value);
+        } else if name == rels_name {
+            rels = Some(value);
+        } else if name == TYPES {
+            types = Some(value);
+        }
+    }
+    let target = target.ok_or_else(|| ConvertError::MissingPart { part: locator.part.clone() })?;
+    let mut changed = std::collections::HashMap::new();
+    changed.insert(
+        locator.part.clone(),
+        rewrite_tracked_paragraph(
+            &target,
+            locator.path[0],
+            original,
+            replacement,
+            author,
+            date,
+            next_id,
+            &locator.part,
+        )?,
+    );
+    if let Some(settings) = settings {
+        changed.insert(SETTINGS.into(), enable_track_revisions(&settings, SETTINGS)?);
+    } else {
+        changed.insert(SETTINGS.into(), br#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:trackRevisions/></w:settings>"#.to_vec());
+        let rels = rels.unwrap_or_else(|| br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_vec());
+        changed.insert(rels_name.clone(), ensure_settings_relationship(&rels, &rels_name)?);
+        let types = types.ok_or_else(|| ConvertError::MissingPart { part: TYPES.into() })?;
+        changed.insert(TYPES.into(), ensure_settings_content_type(&types)?);
+    }
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut written = std::collections::HashSet::with_capacity(changed.len());
+    for index in 0..archive.len() {
+        let file = archive.by_index(index).map_err(|e| ConvertError::Malformed {
+            part: None,
+            detail: format!("unreadable archive entry {index}: {e}"),
+        })?;
+        if let Some(replacement) = changed.get(file.name()) {
+            let name = file.name().to_string();
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(file.compression())
+                .last_modified_time(file.last_modified().unwrap_or_default());
+            output.start_file(&name, options).map_err(zip_error)?;
+            output.write_all(replacement)?;
+            written.insert(name);
+        } else {
+            output.raw_copy_file(file).map_err(zip_error)?;
+        }
+    }
+    for (name, replacement) in changed {
+        if written.insert(name.clone()) {
+            output.start_file(name, zip::write::SimpleFileOptions::default()).map_err(zip_error)?;
+            output.write_all(&replacement)?;
+        }
+    }
+    output.finish().map_err(zip_error).map(|cursor| cursor.into_inner())
+}
+
+fn resolve_all_tracked_changes(bytes: &[u8], accept: bool) -> Result<Vec<u8>, ConvertError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| ConvertError::malformed(format!("not a readable zip archive: {e}")))?;
+    let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut total = 0usize;
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).map_err(|e| ConvertError::Malformed {
+            part: None,
+            detail: format!("unreadable archive entry {index}: {e}"),
+        })?;
+        let name = file.name().to_string();
+        if name.starts_with("word/") && name.ends_with(".xml") {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|e| {
+                ConvertError::malformed_part(name.clone(), format!("unreadable archive entry: {e}"))
+            })?;
+            let (changed, count) = resolve_tracked_xml(&bytes, accept, &name)?;
+            total += count;
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(file.compression())
+                .last_modified_time(file.last_modified().unwrap_or_default());
+            output.start_file(name, options).map_err(zip_error)?;
+            output.write_all(&changed)?;
+        } else {
+            output.raw_copy_file(file).map_err(zip_error)?;
+        }
+    }
+    if total == 0 {
+        return Err(ConvertError::Unsupported(
+            "the DOCX contains no tracked insertions or deletions".into(),
+        ));
+    }
+    let edited = output.finish().map_err(zip_error)?.into_inner();
+    super::parse(&edited)?;
+    Ok(edited)
+}
+
+fn resolve_tracked_xml(
+    bytes: &[u8],
+    accept: bool,
+    part: &str,
+) -> Result<(Vec<u8>, usize), ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut writer = Writer::new(Vec::with_capacity(bytes.len()));
+    let mut suppressed = 0u32;
+    let mut revision_stack: Vec<bool> = Vec::new();
+    let mut count = 0usize;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        match event {
+            Event::Start(start) if matches!(start.local_name().as_ref(), b"ins" | b"del") => {
+                let local = if start.local_name().as_ref() == b"ins" { b"ins" } else { b"del" };
+                count += 1;
+                let keep = (local == b"ins" && accept) || (local == b"del" && !accept);
+                let suppress_this = suppressed > 0 || !keep;
+                if suppress_this {
+                    suppressed += 1;
+                }
+                revision_stack.push(suppress_this);
+            }
+            Event::End(end) if matches!(end.local_name().as_ref(), b"ins" | b"del") => {
+                let suppress_this = revision_stack.pop().ok_or_else(|| {
+                    ConvertError::malformed_part(part, "tracked revision closes without opening")
+                })?;
+                if suppress_this {
+                    suppressed -= 1;
+                }
+            }
+            Event::Start(start) if suppressed == 0 && start.local_name().as_ref() == b"delText" => {
+                writer
+                    .write_event(Event::Start(copy_element_name(&start, "w:t")?))
+                    .map_err(xml_error)?;
+            }
+            Event::End(end) if suppressed == 0 && end.local_name().as_ref() == b"delText" => {
+                writer.write_event(Event::End(BytesEnd::new("w:t"))).map_err(xml_error)?;
+            }
+            Event::Eof => break,
+            other if suppressed == 0 => {
+                writer.write_event(other.into_owned()).map_err(xml_error)?
+            }
+            _ => {}
+        }
+    }
+    Ok((writer.into_inner(), count))
+}
+
+fn copy_element_name(
+    start: &BytesStart<'_>,
+    name: &str,
+) -> Result<BytesStart<'static>, ConvertError> {
+    let mut output = BytesStart::new(name.to_string());
+    for attribute in start.attributes() {
+        output.push_attribute(
+            attribute
+                .map_err(|e| ConvertError::malformed(format!("invalid XML attribute: {e}")))?,
+        );
+    }
+    Ok(output)
+}
+
 /// Delete one paragraph selected by reader evidence.
 pub(super) fn delete_paragraph(
     bytes: &[u8],
@@ -1990,6 +2232,425 @@ fn rewrite_marked_paragraph(
     Ok(writer.into_inner())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn rewrite_tracked_paragraph(
+    bytes: &[u8],
+    target: u32,
+    original: &str,
+    replacement: &str,
+    author: &str,
+    date: &str,
+    revision_id: u64,
+    part: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut writer = Writer::new(Vec::with_capacity(bytes.len() + replacement.len() + 256));
+    let mut paragraph = None;
+    let mut found = false;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        if let Event::Start(start) = &event
+            && start.local_name().as_ref() == b"p"
+        {
+            paragraph = Some(paragraph.map_or(0, |value: u32| value + 1));
+            if paragraph == Some(target) {
+                found = true;
+                let fragment = read_element_fragment(&mut reader, event.into_owned(), part)?;
+                let changed = rewrite_tracked_paragraph_fragment(
+                    &fragment,
+                    original,
+                    replacement,
+                    author,
+                    date,
+                    revision_id,
+                    part,
+                )?;
+                writer.get_mut().extend_from_slice(&changed);
+                continue;
+            }
+        }
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        writer.write_event(event.into_owned()).map_err(xml_error)?;
+    }
+    if !found {
+        return Err(ConvertError::Unsupported("DOCX paragraph locator was not found".into()));
+    }
+    Ok(writer.into_inner())
+}
+
+fn rewrite_tracked_paragraph_fragment(
+    bytes: &[u8],
+    original: &str,
+    replacement: &str,
+    author: &str,
+    date: &str,
+    revision_id: u64,
+    part: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut writer = Writer::new(Vec::with_capacity(bytes.len() + replacement.len() + 256));
+    let mut depth = 0u32;
+    let mut matches = 0usize;
+    let mut changed = false;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid paragraph: {e}")))?;
+        if let Event::Start(start) = &event
+            && depth == 1
+            && start.local_name().as_ref() == b"r"
+        {
+            let run = read_element_fragment(&mut reader, event.into_owned(), part)?;
+            let run_text = simple_run_text(&run, part)?;
+            let count = run_text.match_indices(original).count();
+            matches += count;
+            if count == 1 {
+                if changed {
+                    return Err(ConvertError::Unsupported(
+                        "tracked replacement text is ambiguous in the addressed paragraph".into(),
+                    ));
+                }
+                let at = run_text.find(original).unwrap();
+                let before = &run_text[..at];
+                let after = &run_text[at + original.len()..];
+                write_tracked_run_replacement(
+                    &mut writer,
+                    &run,
+                    before,
+                    original,
+                    replacement,
+                    after,
+                    author,
+                    date,
+                    revision_id,
+                    part,
+                )?;
+                changed = true;
+            } else {
+                writer.get_mut().extend_from_slice(&run);
+            }
+            continue;
+        }
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        writer.write_event(event.into_owned()).map_err(xml_error)?;
+    }
+    if matches == 0 {
+        return Err(ConvertError::Unsupported(
+            "tracked replacement text was not found in the addressed paragraph".into(),
+        ));
+    }
+    if matches != 1 {
+        return Err(ConvertError::Unsupported(
+            "tracked replacement text is ambiguous in the addressed paragraph".into(),
+        ));
+    }
+    Ok(writer.into_inner())
+}
+
+fn simple_run_text(bytes: &[u8], part: &str) -> Result<String, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut text = String::new();
+    let mut in_text = false;
+    let mut text_elements = 0usize;
+    let mut depth = 0u32;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid run: {e}")))?;
+        match &event {
+            Event::Start(start) => {
+                depth += 1;
+                if depth == 2 && start.local_name().as_ref() == b"t" {
+                    text_elements += 1;
+                    in_text = true;
+                } else if depth == 2 && start.local_name().as_ref() != b"rPr" {
+                    return Err(ConvertError::Unsupported(
+                        "tracked replacement requires plain text in one Word run".into(),
+                    ));
+                }
+            }
+            Event::Text(value) if in_text => {
+                text.push_str(&value.decode().map_err(|e| {
+                    ConvertError::malformed_part(part, format!("invalid run text: {e}"))
+                })?);
+            }
+            Event::End(end) => {
+                if end.local_name().as_ref() == b"t" {
+                    in_text = false;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if text_elements != 1 {
+        return Err(ConvertError::Unsupported(
+            "tracked replacement requires exactly one text element in its Word run".into(),
+        ));
+    }
+    Ok(text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_tracked_run_replacement(
+    writer: &mut Writer<Vec<u8>>,
+    source_run: &[u8],
+    before: &str,
+    deleted: &str,
+    inserted: &str,
+    after: &str,
+    author: &str,
+    date: &str,
+    revision_id: u64,
+    part: &str,
+) -> Result<(), ConvertError> {
+    let properties = run_property_bytes(source_run, part)?;
+    write_plain_run(writer, &properties, before, false)?;
+    write_revision_start(writer, "w:del", revision_id, author, date)?;
+    write_plain_run(writer, &properties, deleted, true)?;
+    writer.write_event(Event::End(BytesEnd::new("w:del"))).map_err(xml_error)?;
+    write_revision_start(writer, "w:ins", revision_id + 1, author, date)?;
+    write_plain_run(writer, &properties, inserted, false)?;
+    writer.write_event(Event::End(BytesEnd::new("w:ins"))).map_err(xml_error)?;
+    write_plain_run(writer, &properties, after, false)?;
+    Ok(())
+}
+
+fn run_property_bytes(bytes: &[u8], part: &str) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut depth = 0u32;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid run: {e}")))?;
+        if let Event::Start(start) = &event
+            && depth == 1
+            && start.local_name().as_ref() == b"rPr"
+        {
+            return read_element_fragment(&mut reader, event.into_owned(), part);
+        }
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => return Ok(Vec::new()),
+            _ => {}
+        }
+    }
+}
+
+fn write_plain_run(
+    writer: &mut Writer<Vec<u8>>,
+    properties: &[u8],
+    text: &str,
+    deleted: bool,
+) -> Result<(), ConvertError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    writer.write_event(Event::Start(BytesStart::new("w:r"))).map_err(xml_error)?;
+    writer.get_mut().extend_from_slice(properties);
+    let name = if deleted { "w:delText" } else { "w:t" };
+    let mut start = BytesStart::new(name);
+    if text.starts_with(char::is_whitespace)
+        || text.ends_with(char::is_whitespace)
+        || text.contains("  ")
+    {
+        start.push_attribute(("xml:space", "preserve"));
+    }
+    writer.write_event(Event::Start(start)).map_err(xml_error)?;
+    writer.write_event(Event::Text(BytesText::new(text))).map_err(xml_error)?;
+    writer.write_event(Event::End(BytesEnd::new(name))).map_err(xml_error)?;
+    writer.write_event(Event::End(BytesEnd::new("w:r"))).map_err(xml_error)?;
+    Ok(())
+}
+
+fn write_revision_start(
+    writer: &mut Writer<Vec<u8>>,
+    name: &str,
+    id: u64,
+    author: &str,
+    date: &str,
+) -> Result<(), ConvertError> {
+    let mut start = BytesStart::new(name);
+    let id = id.to_string();
+    start.push_attribute(("w:id", id.as_str()));
+    start.push_attribute(("w:author", author));
+    start.push_attribute(("w:date", date));
+    writer.write_event(Event::Start(start)).map_err(xml_error)
+}
+
+fn next_revision_id_in_xml(bytes: &[u8], part: &str) -> Result<u64, ConvertError> {
+    let mut next = 0u64;
+    let mut reader = Reader::from_reader(bytes);
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        if let Event::Start(start) | Event::Empty(start) = &event
+            && matches!(start.local_name().as_ref(), b"ins" | b"del" | b"moveFrom" | b"moveTo")
+        {
+            for attribute in start.attributes() {
+                let attribute = attribute.map_err(|e| {
+                    ConvertError::malformed_part(part, format!("invalid XML attribute: {e}"))
+                })?;
+                if attribute.key.local_name().as_ref() == b"id"
+                    && let Ok(value) = std::str::from_utf8(attribute.value.as_ref())
+                    && let Ok(value) = value.parse::<u64>()
+                {
+                    next = next.max(value.saturating_add(1));
+                }
+            }
+        }
+        if matches!(event, Event::Eof) {
+            break;
+        }
+    }
+    Ok(next)
+}
+
+fn enable_track_revisions(bytes: &[u8], part: &str) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut writer = Writer::new(Vec::with_capacity(bytes.len() + 32));
+    let mut present = false;
+    loop {
+        let event = reader.read_event().map_err(|e| {
+            ConvertError::malformed_part(part, format!("invalid settings XML: {e}"))
+        })?;
+        if matches!(&event, Event::Start(start) | Event::Empty(start) if start.local_name().as_ref() == b"trackRevisions")
+        {
+            present = true;
+        }
+        if !present && matches!(&event, Event::End(end) if end.local_name().as_ref() == b"settings")
+        {
+            writer
+                .write_event(Event::Empty(BytesStart::new("w:trackRevisions")))
+                .map_err(xml_error)?;
+            present = true;
+        }
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        writer.write_event(event.into_owned()).map_err(xml_error)?;
+    }
+    if !present {
+        return Err(ConvertError::Unsupported("DOCX settings part has no settings root".into()));
+    }
+    Ok(writer.into_inner())
+}
+
+fn ensure_settings_relationship(bytes: &[u8], part: &str) -> Result<Vec<u8>, ConvertError> {
+    let mut reader = Reader::from_reader(bytes);
+    let mut writer = Writer::new(Vec::with_capacity(bytes.len() + 192));
+    let mut present = false;
+    let mut max_id = 0u64;
+    loop {
+        let event = reader.read_event().map_err(|e| {
+            ConvertError::malformed_part(part, format!("invalid relationships XML: {e}"))
+        })?;
+        if let Event::Start(start) | Event::Empty(start) = &event
+            && start.local_name().as_ref() == b"Relationship"
+        {
+            let mut is_settings = false;
+            for attribute in start.attributes() {
+                let attribute = attribute.map_err(|e| {
+                    ConvertError::malformed_part(
+                        part,
+                        format!("invalid relationship attribute: {e}"),
+                    )
+                })?;
+                if attribute.key.local_name().as_ref() == b"Type"
+                    && attribute.value.as_ref().ends_with(b"/settings")
+                {
+                    is_settings = true;
+                }
+                if attribute.key.local_name().as_ref() == b"Id"
+                    && let Some(digits) = attribute.value.as_ref().strip_prefix(b"rId")
+                    && let Ok(value) = std::str::from_utf8(digits)
+                    && let Ok(value) = value.parse::<u64>()
+                {
+                    max_id = max_id.max(value);
+                }
+            }
+            present |= is_settings;
+        }
+        if !present
+            && matches!(&event, Event::End(end) if end.local_name().as_ref() == b"Relationships")
+        {
+            let mut relationship = BytesStart::new("Relationship");
+            let id = format!("rId{}", max_id + 1);
+            relationship.push_attribute(("Id", id.as_str()));
+            relationship.push_attribute((
+                "Type",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
+            ));
+            relationship.push_attribute(("Target", "settings.xml"));
+            writer.write_event(Event::Empty(relationship)).map_err(xml_error)?;
+            present = true;
+        }
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        writer.write_event(event.into_owned()).map_err(xml_error)?;
+    }
+    Ok(writer.into_inner())
+}
+
+fn ensure_settings_content_type(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    const PART: &str = "[Content_Types].xml";
+    let mut reader = Reader::from_reader(bytes);
+    let mut writer = Writer::new(Vec::with_capacity(bytes.len() + 192));
+    let mut present = false;
+    loop {
+        let event = reader.read_event().map_err(|e| {
+            ConvertError::malformed_part(PART, format!("invalid content types XML: {e}"))
+        })?;
+        if let Event::Start(start) | Event::Empty(start) = &event
+            && start.local_name().as_ref() == b"Override"
+        {
+            for attribute in start.attributes() {
+                let attribute = attribute.map_err(|e| {
+                    ConvertError::malformed_part(
+                        PART,
+                        format!("invalid content type attribute: {e}"),
+                    )
+                })?;
+                if attribute.key.local_name().as_ref() == b"PartName"
+                    && attribute.value.as_ref() == b"/word/settings.xml"
+                {
+                    present = true;
+                }
+            }
+        }
+        if !present && matches!(&event, Event::End(end) if end.local_name().as_ref() == b"Types") {
+            let mut item = BytesStart::new("Override");
+            item.push_attribute(("PartName", "/word/settings.xml"));
+            item.push_attribute((
+                "ContentType",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml",
+            ));
+            writer.write_event(Event::Empty(item)).map_err(xml_error)?;
+            present = true;
+        }
+        if matches!(event, Event::Eof) {
+            break;
+        }
+        writer.write_event(event.into_owned()).map_err(xml_error)?;
+    }
+    Ok(writer.into_inner())
+}
+
 fn rewrite_paragraph_fragment(
     bytes: &[u8],
     marked: &str,
@@ -2039,9 +2700,7 @@ fn rewrite_paragraph_fragment(
                 run_wrappers.push(None);
                 continue;
             }
-            Event::Start(start)
-                if depth == 1 && start.local_name().as_ref() == b"hyperlink" =>
-            {
+            Event::Start(start) if depth == 1 && start.local_name().as_ref() == b"hyperlink" => {
                 let wrapper_start = events[index].clone();
                 let mut wrapper_end = None;
                 let mut wrapper_depth = 1u32;
@@ -2089,9 +2748,8 @@ fn rewrite_paragraph_fragment(
                     ConvertError::malformed_part(part, "hyperlink ends before its closing tag")
                 })?;
                 let wrapped_count = run_properties.len() - run_wrappers.len();
-                run_wrappers.extend(
-                    std::iter::repeat_n(Some((wrapper_start, wrapper_end)), wrapped_count),
-                );
+                run_wrappers
+                    .extend(std::iter::repeat_n(Some((wrapper_start, wrapper_end)), wrapped_count));
                 continue;
             }
             Event::Start(_) => depth += 1,
@@ -2897,6 +3555,231 @@ mod tests {
         assert!(
             reopened.source.nodes.iter().any(|node| node.text.as_deref() == Some("after & safe"))
         );
+    }
+
+    fn tracked_document(body: &str) -> Vec<u8> {
+        package(&[
+            (
+                "word/document.xml",
+                format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+                )
+                .as_bytes(),
+            ),
+            (
+                "word/settings.xml",
+                br#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="100"/></w:settings>"#,
+            ),
+            ("custom/preserve.bin", b"same"),
+        ])
+    }
+
+    fn first_paragraph(bytes: &[u8]) -> SourceLocator {
+        to_document_with_source(bytes, Format::Docx)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Paragraph)
+            .unwrap()
+            .locator
+    }
+
+    #[test]
+    fn tracked_replacement_writes_native_revision_markup_and_keeps_formatting() {
+        let bytes = tracked_document(
+            r#"<w:p><w:pPr><w:pStyle w:val="Body"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>Take two tablets daily.</w:t></w:r></w:p>"#,
+        );
+        let edited = track_paragraph_replacement(
+            &bytes,
+            &first_paragraph(&bytes),
+            "two tablets",
+            "one tablet",
+            "Human Reviewer",
+            "2026-08-24T12:00:00Z",
+        )
+        .unwrap();
+        let xml = String::from_utf8(part(&edited, "word/document.xml")).unwrap();
+        assert!(xml.contains(r#"<w:del w:id="0" w:author="Human Reviewer" w:date="2026-08-24T12:00:00Z"><w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:delText>two tablets</w:delText></w:r></w:del>"#));
+        assert!(xml.contains(r#"<w:ins w:id="1" w:author="Human Reviewer" w:date="2026-08-24T12:00:00Z"><w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>one tablet</w:t></w:r></w:ins>"#));
+        assert!(xml.contains("Take "));
+        assert!(xml.contains(" daily."));
+        assert!(
+            String::from_utf8(part(&edited, "word/settings.xml"))
+                .unwrap()
+                .contains("<w:trackRevisions/>")
+        );
+        assert_eq!(part(&edited, "custom/preserve.bin"), b"same");
+    }
+
+    #[test]
+    fn tracked_replacement_refuses_missing_ambiguous_and_cross_run_text() {
+        let missing = tracked_document("<w:p><w:r><w:t>one</w:t></w:r></w:p>");
+        assert!(
+            track_paragraph_replacement(
+                &missing,
+                &first_paragraph(&missing),
+                "two",
+                "three",
+                "Reviewer",
+                "2026-08-24T12:00:00Z"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("not found")
+        );
+        let ambiguous = tracked_document("<w:p><w:r><w:t>one one</w:t></w:r></w:p>");
+        assert!(
+            track_paragraph_replacement(
+                &ambiguous,
+                &first_paragraph(&ambiguous),
+                "one",
+                "two",
+                "Reviewer",
+                "2026-08-24T12:00:00Z"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+        );
+        let split =
+            tracked_document("<w:p><w:r><w:t>one </w:t></w:r><w:r><w:t>tablet</w:t></w:r></w:p>");
+        assert!(
+            track_paragraph_replacement(
+                &split,
+                &first_paragraph(&split),
+                "one tablet",
+                "two tablets",
+                "Reviewer",
+                "2026-08-24T12:00:00Z"
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("not found")
+        );
+    }
+
+    #[test]
+    fn multiple_tracked_replacements_use_unique_ids_and_accept_or_reject_cleanly() {
+        let original = tracked_document(
+            "<w:p><w:r><w:t>Take two tablets.</w:t></w:r></w:p><w:p><w:r><w:t>Store below 30 C.</w:t></w:r></w:p>",
+        );
+        let first = track_paragraph_replacement(
+            &original,
+            &first_paragraph(&original),
+            "two",
+            "one",
+            "Reviewer",
+            "2026-08-24T12:00:00Z",
+        )
+        .unwrap();
+        let second_locator = to_document_with_source(&first, Format::Docx)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .filter(|node| node.locator.kind == SourceNodeKind::Paragraph)
+            .nth(1)
+            .unwrap()
+            .locator;
+        let reviewed = track_paragraph_replacement(
+            &first,
+            &second_locator,
+            "30",
+            "25",
+            "Reviewer",
+            "2026-08-24T12:00:00Z",
+        )
+        .unwrap();
+        let xml = String::from_utf8(part(&reviewed, "word/document.xml")).unwrap();
+        for id in 0..4 {
+            assert_eq!(xml.matches(&format!("w:id=\"{id}\"")).count(), 1);
+        }
+        let accepted = accept_all_tracked_changes(&reviewed).unwrap();
+        let accepted_xml = String::from_utf8(part(&accepted, "word/document.xml")).unwrap();
+        let accepted_text = crate::to_markdown_bytes(&accepted, Format::Docx).unwrap();
+        assert!(accepted_text.contains("Take one tablet"));
+        assert!(accepted_text.contains("below 25 C"));
+        assert!(!accepted_xml.contains("<w:ins"));
+        assert!(!accepted_xml.contains("<w:del"));
+        let rejected = reject_all_tracked_changes(&reviewed).unwrap();
+        let rejected_xml = String::from_utf8(part(&rejected, "word/document.xml")).unwrap();
+        let rejected_text = crate::to_markdown_bytes(&rejected, Format::Docx).unwrap();
+        assert!(rejected_text.contains("Take two tablets"));
+        assert!(rejected_text.contains("below 30 C"));
+        assert!(!rejected_xml.contains("<w:ins"));
+        assert!(!rejected_xml.contains("<w:del"));
+        assert_eq!(part(&accepted, "custom/preserve.bin"), b"same");
+        assert_eq!(part(&rejected, "custom/preserve.bin"), b"same");
+    }
+
+    #[test]
+    fn tracked_replacement_stays_within_seconds_on_a_large_real_content_shape() {
+        let mut body = String::new();
+        for index in 0..5_000 {
+            body.push_str(&format!("<w:p><w:r><w:t>paragraph {index}</w:t></w:r></w:p>"));
+        }
+        let bytes = tracked_document(&body);
+        let locator = to_document_with_source(&bytes, Format::Docx)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .filter(|node| node.locator.kind == SourceNodeKind::Paragraph)
+            .nth(2_500)
+            .unwrap()
+            .locator;
+        let elapsed = within_bounded_time(
+            std::time::Duration::from_secs(20),
+            "a tracked replacement across 5,000 paragraphs",
+            move || {
+                let output = track_paragraph_replacement(
+                    &bytes,
+                    &locator,
+                    "paragraph 2500",
+                    "corrected paragraph 2500",
+                    "Reviewer",
+                    "2026-08-24T12:00:00Z",
+                )
+                .unwrap();
+                assert!(output.len() > bytes.len());
+            },
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn tracked_replacement_cost_grows_linearly_with_real_paragraphs() {
+        let measure = |count: usize| {
+            let mut body = String::new();
+            for index in 0..count {
+                body.push_str(&format!("<w:p><w:r><w:t>paragraph {index}</w:t></w:r></w:p>"));
+            }
+            let bytes = tracked_document(&body);
+            let locator = to_document_with_source(&bytes, Format::Docx)
+                .unwrap()
+                .source
+                .nodes
+                .into_iter()
+                .filter(|node| node.locator.kind == SourceNodeKind::Paragraph)
+                .nth(count / 2)
+                .unwrap()
+                .locator;
+            let started = std::time::Instant::now();
+            track_paragraph_replacement(
+                &bytes,
+                &locator,
+                &format!("paragraph {}", count / 2),
+                "corrected",
+                "Reviewer",
+                "2026-08-24T12:00:00Z",
+            )
+            .unwrap();
+            started.elapsed().as_secs_f64()
+        };
+        let small = measure(1_000).max(1e-6);
+        let large = measure(4_000);
+        assert!(large / small < 6.0, "4x the real paragraphs took {:.2}x", large / small);
     }
 
     #[test]

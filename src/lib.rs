@@ -189,6 +189,29 @@ pub fn docx_replace_paragraph_marked(
     formats::docx_replace_paragraph_marked(bytes, locator, marked)
 }
 
+/// Replace one exact stretch of paragraph text and record a native Word
+/// deletion and insertion with the supplied reviewer identity and date.
+pub fn docx_track_paragraph_replacement(
+    bytes: &[u8],
+    locator: &model::SourceLocator,
+    original: &str,
+    replacement: &str,
+    author: &str,
+    date: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_track_paragraph_replacement(bytes, locator, original, replacement, author, date)
+}
+
+/// Accept all tracked insertions and deletions in the DOCX.
+pub fn docx_accept_all_tracked_changes(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_accept_all_tracked_changes(bytes)
+}
+
+/// Reject all tracked insertions and deletions in the DOCX.
+pub fn docx_reject_all_tracked_changes(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    formats::docx_reject_all_tracked_changes(bytes)
+}
+
 /// Delete one DOCX paragraph using reader-produced evidence.
 pub fn docx_delete_paragraph(
     bytes: &[u8],

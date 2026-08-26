@@ -83,6 +83,25 @@ pub fn docx_replace_paragraph_marked(
     docx::replace_paragraph_marked(bytes, locator, marked)
 }
 
+pub fn docx_track_paragraph_replacement(
+    bytes: &[u8],
+    locator: &crate::model::SourceLocator,
+    original: &str,
+    replacement: &str,
+    author: &str,
+    date: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    docx::track_paragraph_replacement(bytes, locator, original, replacement, author, date)
+}
+
+pub fn docx_accept_all_tracked_changes(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    docx::accept_all_tracked_changes(bytes)
+}
+
+pub fn docx_reject_all_tracked_changes(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    docx::reject_all_tracked_changes(bytes)
+}
+
 pub fn docx_delete_paragraph(
     bytes: &[u8],
     locator: &crate::model::SourceLocator,

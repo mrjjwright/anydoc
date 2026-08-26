@@ -290,6 +290,25 @@ pub fn replace_paragraph_marked(
     edit::replace_paragraph_marked(bytes, locator, marked)
 }
 
+pub fn track_paragraph_replacement(
+    bytes: &[u8],
+    locator: &crate::model::SourceLocator,
+    original: &str,
+    replacement: &str,
+    author: &str,
+    date: &str,
+) -> Result<Vec<u8>, ConvertError> {
+    edit::track_paragraph_replacement(bytes, locator, original, replacement, author, date)
+}
+
+pub fn accept_all_tracked_changes(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    edit::accept_all_tracked_changes(bytes)
+}
+
+pub fn reject_all_tracked_changes(bytes: &[u8]) -> Result<Vec<u8>, ConvertError> {
+    edit::reject_all_tracked_changes(bytes)
+}
+
 pub fn delete_paragraph(
     bytes: &[u8],
     locator: &crate::model::SourceLocator,
