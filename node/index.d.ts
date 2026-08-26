@@ -91,7 +91,7 @@ export interface Block {
   blocks?: Array<Block>
   /** codeBlock. */
   lang?: string
-  /** codeBlock. */
+  /** codeBlock, math (LaTeX source without delimiters). */
   text?: string
 }
 
@@ -102,7 +102,8 @@ export declare const enum BlockKind {
   table = 'table',
   blockQuote = 'blockQuote',
   codeBlock = 'codeBlock',
-  rule = 'rule'
+  rule = 'rule',
+  math = 'math'
 }
 
 export interface Cell {
@@ -303,7 +304,7 @@ export declare const enum ImageSourceKind {
 
 export interface Inline {
   kind: InlineKind
-  /** text. */
+  /** text; math (LaTeX source without delimiters). */
   text?: string
   /** text. */
   style?: Style
@@ -319,6 +320,8 @@ export interface Inline {
   anchor?: string
   /** noteRef: the id of the note in `Document.notes`. */
   noteId?: string
+  /** checkbox: its state. */
+  checked?: boolean
 }
 
 export declare const enum InlineKind {
@@ -328,7 +331,11 @@ export declare const enum InlineKind {
   /** Zero-width marker for an internal link target at this position. */
   anchor = 'anchor',
   noteRef = 'noteRef',
-  lineBreak = 'lineBreak'
+  lineBreak = 'lineBreak',
+  /** An inline formula. */
+  math = 'math',
+  /** A checkbox control. */
+  checkbox = 'checkbox'
 }
 
 export interface LinkTarget {
@@ -355,8 +362,6 @@ export interface List {
 
 export interface ListItem {
   blocks: Array<Block>
-  /** Task-list state, when the item carries a checkbox. */
-  checked?: boolean
   /**
    * Literal marker text that overrides the list marker when the source
    * number text cannot be reproduced from the marker and position alone

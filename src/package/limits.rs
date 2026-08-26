@@ -36,6 +36,9 @@ pub const MAX_XML_DEPTH: usize = 256;
 /// memory. Until then one cap serves both and the streamed worksheet sets it.
 pub const MAX_XML_NODES: usize = 6_000_000;
 
+/// Maximum grid positions one spreadsheet table may materialize: 4 million.
+pub const MAX_GRID_SLOTS: u64 = 4_000_000;
+
 /// Maximum content-bearing cells a repeat expansion may produce per table.
 pub const MAX_EXPANSION: u64 = 4_000_000;
 
