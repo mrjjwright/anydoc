@@ -707,7 +707,7 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
             if child.is(ns::M, "oMath") {
                 let tex = omath_to_tex(child);
                 if !tex.is_empty() {
-                    self.push(Inline::Math(tex));
+                    self.push_unmapped(Inline::Math(tex));
                 }
                 continue;
             }
@@ -1071,6 +1071,8 @@ fn normalized_inline_bytes(inline: &Inline) -> u32 {
         Inline::Link { content, .. } => content.iter().map(normalized_inline_bytes).sum(),
         Inline::Image { alt, .. } => alt.len() as u32,
         Inline::LineBreak => 1,
+        Inline::Math(tex) => tex.len() as u32,
+        Inline::Checkbox(_) => 3,
         Inline::Anchor(_) | Inline::NoteRef(_) => 0,
     }
 }

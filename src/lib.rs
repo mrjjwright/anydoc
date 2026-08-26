@@ -127,6 +127,9 @@ pub fn to_markdown_bytes(
     if format == Format::Pdf {
         return formats::pdf::to_markdown(bytes);
     }
+    if format == Format::Csv {
+        return formats::csv::to_markdown(bytes);
+    }
     Ok(document_to_markdown(&to_document(bytes, format)?))
 }
 

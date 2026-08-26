@@ -52,6 +52,7 @@ fn blocks_text(blocks: &[Block]) -> String {
             Block::Heading { content, .. } => text.push_str(&inlines_to_plain_text(content)),
             Block::BlockQuote(children) => text.push_str(&blocks_text(children)),
             Block::CodeBlock { text: code, .. } => text.push_str(code),
+            Block::Math(math) => text.push_str(math),
             Block::List(list) => {
                 for item in &list.items {
                     text.push_str(&blocks_text(&item.blocks));

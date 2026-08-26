@@ -610,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn normalized_text_mapping_uses_post_normalization_whitespace_tabs_and_breaks() {
+    fn normalized_text_mapping_preserves_run_edge_whitespace_tabs_and_breaks() {
         let document = format!(
             r#"<w:document {W}><w:body><w:p>
                 <w:r><w:t>  trim  </w:t></w:r>
@@ -623,7 +623,7 @@ mod tests {
         assert_eq!(projections.len(), 4);
         assert_eq!(
             projections.iter().map(|p| (p.target.start, p.target.end)).collect::<Vec<_>>(),
-            [(0, 4), (4, 5), (5, 11), (11, 12)]
+            [(0, 8), (8, 9), (9, 15), (15, 16)]
         );
         assert_eq!(parsed.source.nodes[1].text.as_deref(), Some("  trim  "));
         assert_eq!(parsed.source.nodes[2].text.as_deref(), Some("\t kept \n"));

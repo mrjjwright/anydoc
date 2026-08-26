@@ -22,6 +22,131 @@ pub fn parse(bytes: &[u8]) -> Result<Document, ConvertError> {
     Ok(parse_inner(bytes, Evidence::Skip)?.document)
 }
 
+/// Convert CSV directly to Markdown without retaining 2 complete
+/// 10-million-cell tables: the canonical cell model and then the rendered
+/// cell grid. The first pass establishes the width and header decision; the
+/// second writes rows straight into the final string.
+pub fn to_markdown(bytes: &[u8]) -> Result<String, ConvertError> {
+    let text = decode(bytes);
+    let delimiter = sniff_delimiter(&text);
+    let mut reader = ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delimiter)
+        .from_reader(text.as_bytes());
+    let mut record = csv::StringRecord::new();
+    let mut sample: Vec<Vec<Cell>> = Vec::new();
+    let mut width = 0usize;
+    loop {
+        match reader.read_record(&mut record) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(error) => {
+                log::warn!("skipping unreadable csv record: {error}");
+                continue;
+            }
+        }
+        width = width.max(
+            record
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| field_has_renderable_text(field))
+                .map(|(index, _)| index)
+                .last()
+                .map_or(0, |index| index + 1),
+        );
+        if sample.len() <= 50 {
+            sample.push(
+                record
+                    .iter()
+                    .map(|field| Cell::from_inlines(vec![Inline::plain(clean_text(field))]))
+                    .collect(),
+            );
+        }
+    }
+    if width == 0 {
+        return Ok(String::new());
+    }
+    let header_rows = resolve_header_rows(&Table::from_rows(sample, 0, TableKind::Data), 0);
+    let mut reader = ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delimiter)
+        .from_reader(text.as_bytes());
+    let mut out = String::with_capacity(text.len().saturating_add(text.len() / 4));
+    let mut row_index = 0usize;
+    if header_rows == 0 {
+        push_markdown_row(&mut out, std::iter::empty(), width);
+        out.push('\n');
+        push_markdown_separator(&mut out, width);
+        out.push('\n');
+    }
+    loop {
+        match reader.read_record(&mut record) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(error) => {
+                log::warn!("skipping unreadable csv record: {error}");
+                continue;
+            }
+        }
+        if row_index == 1 && header_rows == 1 {
+            push_markdown_separator(&mut out, width);
+            out.push('\n');
+        }
+        push_markdown_row(&mut out, record.iter(), width);
+        out.push('\n');
+        row_index += 1;
+    }
+    if row_index == 1 && header_rows == 1 {
+        push_markdown_separator(&mut out, width);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Whether cleaning can leave non-padding content, without allocating the
+/// cleaned value during the CSV width pass.
+fn field_has_renderable_text(field: &str) -> bool {
+    field.chars().any(|character| match character {
+        '\u{ad}' | '\u{200b}' | '\u{feff}' => false,
+        character if character.is_control() => false,
+        character => !character.is_whitespace(),
+    })
+}
+
+fn push_markdown_row<'a>(
+    out: &mut String,
+    fields: impl IntoIterator<Item = &'a str>,
+    width: usize,
+) {
+    out.push('|');
+    let mut written = 0usize;
+    for field in fields.into_iter().take(width) {
+        out.push(' ');
+        if field.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            // The common export value needs neither Unicode cleaning nor
+            // Markdown escaping. Append it directly instead of allocating 2
+            // temporary strings for every cell in a wide CSV.
+            out.push_str(field);
+        } else {
+            out.push_str(&crate::render::markdown::render_plain_table_cell(&clean_text(field)));
+        }
+        out.push_str(" |");
+        written += 1;
+    }
+    for _ in written..width {
+        out.push_str("  |");
+    }
+}
+
+fn push_markdown_separator(out: &mut String, width: usize) {
+    out.push('|');
+    for _ in 0..width {
+        out.push_str(" --- |");
+    }
+}
+
 /// Parse CSV and retain row-and-column cell evidence without workbook-only claims.
 pub fn parse_with_source(bytes: &[u8]) -> Result<DocumentWithSource, ConvertError> {
     parse_inner(bytes, Evidence::Collect)
@@ -228,6 +353,21 @@ mod tests {
         let Block::Paragraph(inlines) = &cell.blocks[0] else { panic!() };
         let crate::model::Inline::Text { text, .. } = &inlines[0] else { panic!() };
         assert_eq!(text, "  padded  ");
+    }
+
+    #[test]
+    fn direct_markdown_matches_the_canonical_document_renderer() {
+        for bytes in [
+            b"name,qty\nalpha,1\nbeta,2\n".as_slice(),
+            b"alpha,1\nbeta,2\n".as_slice(),
+            b"name,notes,\nalpha,\"a | b\",\nbeta,\"  padded  \",\n".as_slice(),
+            b"title\na\nb\n".as_slice(),
+        ] {
+            assert_eq!(
+                to_markdown(bytes).unwrap(),
+                crate::render::markdown::document_to_markdown(&parse(bytes).unwrap())
+            );
+        }
     }
 
     #[test]

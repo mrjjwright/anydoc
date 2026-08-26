@@ -28,6 +28,14 @@ pub(crate) fn escape_marker_label(label: &str, ctx: InlineContext) -> String {
     escape_text(&cleaned, ctx, opts)
 }
 
+/// Render one plain CSV or spreadsheet value as a GFM table cell without
+/// constructing a document model. Direct CSV conversion uses this while the
+/// document APIs continue to retain the complete canonical table.
+pub(crate) fn render_plain_table_cell(text: &str) -> String {
+    let rendered = escape_text(text, InlineContext::TableCell, EscapeOpts::default());
+    rendered.trim().to_string()
+}
+
 /// Footnote id -> rendered number, shared by all render functions.
 type NoteNumbers = HashMap<String, usize>;
 

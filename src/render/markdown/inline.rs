@@ -89,6 +89,24 @@ pub(crate) fn render_inlines(inlines: &[Inline], ctx: InlineContext, rc: &Ctx) -
 }
 
 fn render_inlines_mode(inlines: &[Inline], ctx: InlineContext, in_label: bool, rc: &Ctx) -> String {
+    // CSV and spreadsheet cells overwhelmingly contain one plain text run.
+    // Keep that path allocation-equivalent to the renderer before math and
+    // cross-run delimiter lookahead were added: one run has no later run to
+    // inspect, so normalising it and building a suffix table cannot change
+    // the result.
+    if let [Inline::Text { text, style }] = inlines
+        && *style == Style::PLAIN
+    {
+        return escape_text(
+            text,
+            ctx,
+            EscapeOpts {
+                at_line_start: ctx == InlineContext::Block,
+                in_label,
+                ..Default::default()
+            },
+        );
+    }
     let runs = normalize(inlines, rc);
     let suffix = delims_ahead(&runs, rc);
     let mut out = String::new();

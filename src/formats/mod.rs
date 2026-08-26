@@ -1,6 +1,6 @@
 //! One frontend per input format; each parses bytes into the document model.
 
-mod csv;
+pub(crate) mod csv;
 pub mod detect;
 mod doc;
 pub(crate) mod docx;

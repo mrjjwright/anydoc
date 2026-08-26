@@ -15,7 +15,7 @@ use crate::shared::delta::rebase_emphasis;
 use crate::shared::fields::field_result;
 use crate::shared::list::{ListEntry, ListKey, MarkerKind, flush_list};
 use crate::shared::math::{math_lines, omath_para_to_tex};
-use crate::shared::text::{clean_char, clean_text, clean_text_into};
+use crate::shared::text::{clean_char, clean_text_into};
 use lexer::{Lexer, Token};
 use std::collections::HashMap;
 use std::rc::Rc;
