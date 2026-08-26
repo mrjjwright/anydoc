@@ -6,6 +6,7 @@ description = "Node.js bindings for anydoc"
 license = "MIT"
 repository = "https://github.com/firecrawl/anydoc"
 publish = false
+exclude = ["node_modules/**"]
 
 [lib]
 crate-type = ["cdylib"]
