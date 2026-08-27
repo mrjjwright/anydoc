@@ -242,7 +242,7 @@ document bytes
   │               │
   │               └─► GFM serializer → Markdown
   │
-  └─► PDF → pdf-inspector    → Markdown directly
+  └─► PDF → pdf-inspector    → shared document model → Markdown renderer
 ```
 
 Because every format funnels through the same document model and serializer, output quirks get fixed once. A table-escaping fix for docx is automatically a table-escaping fix for rtf, odt, and everything else.

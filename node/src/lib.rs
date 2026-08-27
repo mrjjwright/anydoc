@@ -19,9 +19,7 @@ pub enum Format {
     doc,
     docx,
     odt,
-    /// Converted with pdf-inspector, which emits Markdown directly:
-    /// `toDocument` is unsupported for PDFs. Scanned or image-only PDFs
-    /// (needing OCR) error as unsupported.
+    /// Parsed with pdf-inspector into the shared document model.
     pdf,
     ppt,
     pptx,
@@ -122,9 +120,6 @@ pub fn to_markdown_bytes(
 
 /// Parse an in-memory document into the document model, which also carries
 /// the embedded assets. Without a format, it is detected from the content.
-///
-/// Unsupported for `pdf`: PDF conversion produces Markdown directly and has
-/// no document-model form; use `toMarkdownBytes`.
 ///
 /// Rejects with an `Error` carrying a `ConvertErrorCode` on `code`.
 #[napi(ts_return_type = "Promise<Document>")]

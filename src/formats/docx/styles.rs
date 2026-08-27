@@ -37,6 +37,7 @@ impl Toggles {
             bold: base.bold ^ self.bold,
             italic: base.italic ^ self.italic,
             strike: base.strike ^ self.strike,
+            underline: base.underline,
             code: base.code,
         }
     }
@@ -225,6 +226,9 @@ pub fn rpr_delta(rpr: &Element) -> StyleDelta {
         } else {
             None
         },
+        underline: rpr
+            .find(ns::W, "u")
+            .map(|underline| underline.attr(ns::W, "val") != Some("none")),
         code: None,
     }
 }

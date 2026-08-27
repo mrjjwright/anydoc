@@ -224,4 +224,483 @@ export interface Asset {
   originPart: string
   data: Uint8Array
 }
+
+/**
+ * The native-evidence and lossless-writer shapes, spelled exactly as the
+ * Node bindings spell them (`node/index.d.ts`), so one TypeScript type
+ * satisfies both packages. Byte fields are `Uint8Array` here, where the Node
+ * bindings say `Buffer`.
+ */
+/**
+ * One edit in an ordered transaction. `operation` selects the fields used.
+ * Locators must be copied unchanged from source evidence.
+ */
+export interface BatchEdit {
+  operation: string
+  locator?: SourceLocator
+  locators?: Array<SourceLocator>
+  text?: string
+  original?: string
+  author?: string
+  date?: string
+  lines?: Array<string>
+  level?: number
+  hidden?: boolean
+  replacement?: Uint8Array
+  latin?: string
+  eastAsian?: string
+  percent?: number
+  paraId?: string
+  newSlideId?: string
+  newSlideNumber?: number
+  number?: number
+  boolean?: boolean
+  cells?: Array<string | undefined | null>
+  memberRows?: Array<number>
+  rows?: Array<OptionalTextRow>
+  values?: Array<ParagraphValue>
+  items?: Array<ImageCaptionItem>
+  endTexts?: Array<string>
+  headingStyle?: string
+  paraIds?: Array<string>
+  address?: string
+  reference?: string
+  categories?: Array<string>
+  series?: Array<PptxChartSeriesFill>
+}
+
+export interface DocumentWithSource {
+  document: Document
+  nodes: Array<SourceNode>
+  projections: Array<TextProjection>
+  losses: Array<SourceLoss>
+}
+
+export interface DocxCreateBlock {
+  /** paragraph, heading, table, or styledTable. */
+  kind: string
+  text?: string
+  level?: number
+  rows?: Array<Array<string>>
+  widths?: Array<number>
+  headerFill?: string
+}
+
+export interface DocxCreateOptions {
+  blocks: Array<DocxCreateBlock>
+  title: string
+  author: string
+  createdAt: string
+}
+
+export interface DocxHeaderNormalizationResult {
+  bytes: Uint8Array
+  changed: boolean
+  imageCount: number
+}
+
+export interface DocxImageFitResult {
+  bytes: Uint8Array
+  fitted: number
+}
+
+export interface DocxImagePaginationResult {
+  bytes: Uint8Array
+  changed: boolean
+  imageCount: number
+}
+
+export interface DocxPackageInspect {
+  paragraphs: number
+  hyperlinks: number
+  trackedChanges: number
+  comments: number
+  hiddenRuns: number
+}
+
+export interface ImageCaptionItem {
+  image: Uint8Array
+  caption: string
+}
+
+export interface NativeXmlAttribute {
+  namespace?: string
+  name: string
+  value: string
+}
+
+/**
+ * One entry in a lossless pre-order representation of a native XML tree.
+ * `depth` reconstructs parentage and array order preserves mixed content.
+ */
+export interface NativeXmlNode {
+  kind: string
+  depth: number
+  namespace?: string
+  name?: string
+  attributes: Array<NativeXmlAttribute>
+  text?: string
+}
+
+export interface OptionalTextRow {
+  cells: Array<string | undefined | null>
+}
+
+export interface ParagraphValue {
+  paraId: string
+  text: string
+}
+
+export interface PptxChartSeriesFill {
+  name: string
+  values: Array<number>
+}
+
+export interface PptxChartText {
+  locator: SourceLocator
+  kind: string
+  value: string
+}
+
+export interface PptxComparison {
+  originalFileName: string
+  revisedFileName: string
+  originalSlideCount: number
+  revisedSlideCount: number
+  comparedSlideCount: number
+  addedSlides: number
+  removedSlides: number
+  changedSlides: number
+  changeCount: number
+  slides: Array<PptxSlideDiff>
+}
+
+export interface PptxDesignFacts {
+  themeColors: Array<PptxThemeColor>
+  fonts: Array<string>
+  slides: Array<PptxSlideDesign>
+}
+
+export interface PptxProductionMetrics {
+  fileName: string
+  totalSlides: number
+  hiddenSlides: number
+  slideWordCount: number
+  notesWordCount: number
+  totalWordCount: number
+  textBoxCount: number
+  tableCount: number
+  chartCount: number
+  imageCount: number
+  uniqueFonts: Array<string>
+  nonThemeFonts: Array<string>
+  animationsPresent: boolean
+  hyperlinkCount: number
+  interactivePresent: boolean
+  videoCount: number
+  audioCount: number
+  mediaCount: number
+  transitionCount: number
+  slideWidthEmu: number
+  slideHeightEmu: number
+  aspectRatio: number
+  smallFontRunCount: number
+  denseSlideCount: number
+  slides: Array<PptxSlideProductionMetrics>
+}
+
+export interface PptxSlideChange {
+  kind: string
+  label: string
+  original: string
+  revised: string
+}
+
+export interface PptxSlideDesign {
+  slideNumber: number
+  locator: SourceLocator
+  background?: string
+  fonts: Array<string>
+}
+
+export interface PptxSlideDiff {
+  slideNumber: number
+  status: string
+  changes: Array<PptxSlideChange>
+  original?: PptxSlideSnapshot
+  revised?: PptxSlideSnapshot
+}
+
+export interface PptxSlideProductionMetrics {
+  slideNumber: number
+  locator: SourceLocator
+  hidden: boolean
+  wordCount: number
+  notesWordCount: number
+  textBoxCount: number
+  tableCount: number
+  chartCount: number
+  imageCount: number
+  hyperlinkCount: number
+  videoCount: number
+  audioCount: number
+  mediaCount: number
+  transitionCount: number
+  animationsPresent: boolean
+  smallFontRunCount: number
+  dense: boolean
+}
+
+export interface PptxSlideSnapshot {
+  slideNumber: number
+  locator: SourceLocator
+  text: string
+  notes: string
+  shapeCount: number
+  textBoxCount: number
+  tableCount: number
+  chartCount: number
+  imageCount: number
+  hyperlinkCount: number
+  videoCount: number
+  audioCount: number
+  mediaCount: number
+  textBlocks: Array<string>
+  hyperlinkTargets: Array<string>
+  imageFingerprints: Array<string>
+  chartFingerprints: Array<string>
+  tableFingerprints: Array<string>
+}
+
+export interface PptxThemeColor {
+  name: string
+  value: string
+}
+
+export interface PptxTransform {
+  x: number
+  y: number
+  cx: number
+  cy: number
+}
+
+export interface PreservationEntry {
+  part: string
+  byteIdentical: boolean
+  reason: string
+}
+
+export interface ProjectionOrigin {
+  /** direct, synthetic, or composite. */
+  kind: string
+  source?: SourceLocator
+  sources?: Array<SourceLocator>
+  syntheticKind?: string
+}
+
+export interface SourceLocator {
+  /**
+   * Versioned, complete mutation address. Consumers must store and return
+   * this value rather than rebuilding it from the display fields below.
+   */
+  opaque: string
+  format: string
+  part: string
+  kind: string
+  nativeId?: string
+  nativeName?: string
+  path: Array<number>
+}
+
+export interface SourceLoss {
+  owner?: SourceLocator
+  kind: string
+  feature: string
+}
+
+/**
+ * Stable, versioned evidence object. Fields which do not apply to `kind` are
+ * absent. This deliberately mirrors the Rust evidence model without exposing
+ * Rust's Debug format as an API.
+ */
+export interface SourceMetadata {
+  schemaVersion: number
+  kind: string
+  nativeNodes?: Array<NativeXmlNode>
+  relationshipId?: string
+  mediaPart?: string
+  embedded?: boolean
+  format?: string
+  capabilities?: Array<string>
+  order?: number
+  name?: string
+  visibility?: string
+  protected?: boolean
+  dataValidationCount?: number
+  address?: string
+  rawValue?: string
+  displayedValue?: string
+  valueType?: string
+  formula?: string
+  cachedValue?: string
+  styleIndex?: number
+  style?: SpreadsheetCellStyle
+  row?: number
+  height?: number
+  hidden?: boolean
+  outlineLevel?: number
+  min?: number
+  max?: number
+  width?: number
+  localSheetId?: number
+  displayName?: string
+  reference?: string
+  subject?: string
+  relationshipType?: string
+  shapeKind?: string
+  transform?: PptxTransform
+  slideTransform?: PptxTransform
+  fillNodes?: Array<NativeXmlNode>
+  presetGeometry?: string
+  paragraphStyle?: string
+  listLevel?: number
+  placeholderType?: string
+  placeholderIndex?: string
+  chartType?: string
+  categoryCount?: number
+  seriesCount?: number
+}
+
+export interface SourceNode {
+  locator: SourceLocator
+  text?: string
+  metadata?: SourceMetadata
+}
+
+export interface SpreadsheetCellStyle {
+  numberFormat: string
+  fontName: string
+  fontSize?: number
+  bold: boolean
+  italic: boolean
+  fill: string
+  border: string
+  horizontalAlignment: string
+  verticalAlignment: string
+  wrapText: boolean
+  locked?: boolean
+  hidden?: boolean
+}
+
+export interface TextProjection {
+  paragraph: SourceLocator
+  role: string
+  start: number
+  end: number
+  origin: ProjectionOrigin
+}
+
+export interface WriteResult {
+  bytes: Uint8Array
+  preservation: Array<PreservationEntry>
+}
+
+export interface XlsxBatchCellEdit {
+  sheet: SourceLocator
+  address: string
+  text?: string
+  formula?: string
+  clear?: boolean
+  fillColor?: string
+  wrapText?: boolean
+}
+
+export interface XlsxBatchColumnWidth {
+  sheet: SourceLocator
+  column: number
+  width: number
+}
+
+export interface XlsxBuildCell {
+  text?: string
+  number?: number
+  boolean?: boolean
+  formula?: string
+  styleIndex?: number
+}
+
+export interface XlsxBuildRow {
+  cells: Array<XlsxBuildCell>
+}
+
+export interface XlsxBuildSheet {
+  name: string
+  rows: Array<XlsxBuildRow>
+  columnWidths?: Array<number>
+  rowHeights?: Array<number>
+  autoFilter?: string
+  visibility?: string
+  protected?: boolean
+  frozenRows?: number
+  validations?: Array<XlsxBuildValidation>
+}
+
+export interface XlsxBuildStyle {
+  bold?: boolean
+  fontColor?: string
+  fillColor?: string
+  wrapText?: boolean
+  horizontalAlignment?: string
+  verticalAlignment?: string
+  numberFormat?: string
+}
+
+export interface XlsxBuildValidation {
+  sqref: string
+  formula: string
+}
+
+export interface XlsxBuildWorkbook {
+  sheets: Array<XlsxBuildSheet>
+  styles?: Array<XlsxBuildStyle>
+}
+
+export interface XlsxImagePlacement {
+  rowIndex: number
+  columnIndex: number
+  bytes: Uint8Array
+  extension: string
+}
+
+export interface XlsxPackageComparison {
+  passed: boolean
+  comparedPartCount: number
+  mismatchedParts: Array<string>
+  missingParts: Array<string>
+  extraParts: Array<string>
+}
+
+export interface XlsxPackageEvidence {
+  parts: Array<string>
+  drawings: Array<string>
+  vmlDrawings: Array<string>
+  controlProperties: Array<string>
+  tableRefs: Array<string>
+}
+
+export interface XlsxRichTextRun {
+  text: string
+  fontColor?: string
+}
+
+export interface XlsxSheetConstraints {
+  sheetName: string
+  protected: boolean
+  dataValidationCount: number
+  hiddenState: string
+}
+
+export interface XlsxWorkbookConstraints {
+  sheets: Array<XlsxSheetConstraints>
+}
 "#;

@@ -6,6 +6,7 @@
 
 #![warn(missing_docs)]
 
+pub mod bindings;
 pub mod model;
 pub mod office_create;
 pub mod office_read;
@@ -36,9 +37,8 @@ pub enum Format {
     Docx,
     /// OpenDocument Text (`.odt`).
     Odt,
-    /// Converted with [pdf-inspector], which emits Markdown directly:
-    /// [`to_document`] is unsupported for PDFs. Scanned/image-only PDFs
-    /// (needing OCR) error as unsupported.
+    /// Parsed by [pdf-inspector] into the shared document model. Markdown is
+    /// rendered from that model in the same way as every other format.
     ///
     /// [pdf-inspector]: https://github.com/firecrawl/pdf-inspector
     Pdf,
@@ -122,11 +122,6 @@ pub fn to_markdown_bytes(
     format: impl Into<Option<Format>>,
 ) -> Result<String, ConvertError> {
     let format = resolve_format(bytes, format.into())?;
-    // PDFs convert to Markdown directly (pdf-inspector) without passing
-    // through the document model.
-    if format == Format::Pdf {
-        return formats::pdf::to_markdown(bytes);
-    }
     if format == Format::Csv {
         return formats::csv::to_markdown(bytes);
     }
@@ -136,8 +131,6 @@ pub fn to_markdown_bytes(
 /// Parse an in-memory document into the document model. Pass a [`Format`] to
 /// select the parser, or `None` to detect it from the content.
 ///
-/// Unsupported for [`Format::Pdf`]: PDF conversion produces Markdown
-/// directly and has no document-model form; use [`to_markdown_bytes`].
 pub fn to_document(
     bytes: &[u8],
     format: impl Into<Option<Format>>,

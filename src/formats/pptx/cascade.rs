@@ -161,6 +161,7 @@ pub fn rpr_delta(rpr: &Element) -> StyleDelta {
         bold: on_off("b"),
         italic: on_off("i"),
         strike: rpr.attr(ns::A, "strike").map(|v| matches!(v, "sngStrike" | "dblStrike")),
+        underline: rpr.attr(ns::A, "u").map(|value| value != "none"),
         code: None,
     }
 }

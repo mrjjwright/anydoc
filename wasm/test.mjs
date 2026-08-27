@@ -36,9 +36,9 @@ test('toMarkdownBytes detects the format when none is named', () => {
   assert.match(toMarkdownBytes(CSV, 'csv'), /\| --- \|/)
 })
 
-test('pdf converts to Markdown but has no document model', () => {
+test('pdf converts to Markdown and to the document model', () => {
   assert.ok(toMarkdownBytes(PDF).length > 0)
-  assert.throws(() => toDocument(PDF), /pdf/i)
+  assert.ok(toDocument(PDF).blocks.length > 0)
 })
 
 test('toDocument exposes the document model', () => {

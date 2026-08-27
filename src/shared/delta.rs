@@ -9,6 +9,7 @@ pub struct StyleDelta {
     pub bold: Option<bool>,
     pub italic: Option<bool>,
     pub strike: Option<bool>,
+    pub underline: Option<bool>,
     pub code: Option<bool>,
 }
 
@@ -20,6 +21,7 @@ impl StyleDelta {
             bold: child.bold.or(self.bold),
             italic: child.italic.or(self.italic),
             strike: child.strike.or(self.strike),
+            underline: child.underline.or(self.underline),
             code: child.code.or(self.code),
         }
     }
@@ -29,6 +31,7 @@ impl StyleDelta {
             bold: self.bold.unwrap_or(base.bold),
             italic: self.italic.unwrap_or(base.italic),
             strike: self.strike.unwrap_or(base.strike),
+            underline: self.underline.unwrap_or(base.underline),
             code: self.code.unwrap_or(base.code),
         }
     }

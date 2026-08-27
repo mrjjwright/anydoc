@@ -353,6 +353,9 @@ fn render_text_run(
         if style.code {
             push_code_span(core, ctx, out);
         } else {
+            if style.underline {
+                out.push_str("<u>");
+            }
             let mut open = String::new();
             if style.strike {
                 open.push_str("~~");
@@ -371,6 +374,9 @@ fn render_text_run(
                 EscapeOpts { styled: true, in_label: opts.in_label, ..Default::default() },
             ));
             out.push_str(&close);
+            if style.underline {
+                out.push_str("</u>");
+            }
         }
     }
     if !trail.is_empty() {

@@ -250,6 +250,7 @@ pub fn text_properties_delta(elem: &Element) -> StyleDelta {
             .map(|w| w == "bold" || w.parse::<u32>().is_ok_and(|n| n >= 600)),
         italic: props.attr(ns::FO, "font-style").map(|s| s == "italic" || s == "oblique"),
         strike: props.attr(ns::STYLE, "text-line-through-style").map(|lt| lt != "none"),
+        underline: props.attr(ns::STYLE, "text-underline-style").map(|value| value != "none"),
         code: None,
     }
 }

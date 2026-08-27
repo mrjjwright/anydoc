@@ -167,8 +167,6 @@ fn to_markdown_bytes(py: Python<'_>, data: Vec<u8>, format: Option<&str>) -> PyR
 /// Parse an in-memory document into the document model, which also carries
 /// the embedded assets. Without a format, it is detected from the content.
 ///
-/// Unsupported for `pdf`: PDF conversion produces Markdown directly and has
-/// no document-model form; use `to_markdown_bytes`.
 #[pyfunction]
 #[pyo3(signature = (data, format=None))]
 fn to_document(

@@ -5,9 +5,21 @@
 
 use wasm_bindgen::prelude::*;
 
+use backing::convert_error;
+
+/// The allocator this module runs on. See `allocator.rs` for why the default
+/// one is not good enough.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[global_allocator]
+static ALLOCATOR: allocator::Allocator = allocator::allocator();
+
+#[cfg(target_arch = "wasm32")]
+mod allocator;
+mod backing;
 mod document;
 mod typescript;
 
+pub use backing::*;
 pub use document::*;
 
 /// Input format, named after the extension that identifies it. Container
@@ -19,9 +31,8 @@ pub enum Format {
     Doc = "doc",
     Docx = "docx",
     Odt = "odt",
-    /// Converted with pdf-inspector, which emits Markdown directly:
-    /// `toDocument` is unsupported for PDFs. Scanned or image-only PDFs
-    /// (needing OCR) error as unsupported.
+    /// Parsed with pdf-inspector into the shared document model. Scanned or
+    /// image-only PDFs (needing OCR) error as unsupported.
     Pdf = "pdf",
     Ppt = "ppt",
     Pptx = "pptx",
@@ -106,8 +117,6 @@ pub fn to_markdown_bytes(bytes: &[u8], format: Option<Format>) -> Result<String,
 /// Parse an in-memory document into the document model, which also carries
 /// the embedded assets. Without a format, it is detected from the content.
 ///
-/// Unsupported for `pdf`: PDF conversion produces Markdown directly and has
-/// no document-model form; use `toMarkdownBytes`.
 ///
 /// Throws an `Error` carrying a `ConvertErrorCode` on `code`.
 #[wasm_bindgen(js_name = toDocument, unchecked_return_type = "Document")]
@@ -116,14 +125,4 @@ pub fn to_document(bytes: &[u8], format: Option<Format>) -> Result<JsValue, JsVa
         anydoc::to_document(bytes, format.map(anydoc::Format::from)).map_err(convert_error)?;
     serde_wasm_bindgen::to_value(&Document::from(document))
         .map_err(|error| js_sys::Error::new(&error.to_string()).into())
-}
-
-/// The thrown value: a JS `Error` carrying the crate's message, with the
-/// variant name on `code` for callers to branch on.
-fn convert_error(error: anydoc::ConvertError) -> JsValue {
-    let thrown = js_sys::Error::new(&error.to_string());
-    // Only fails on a non-object target, which `thrown` is not.
-    let _ =
-        js_sys::Reflect::set(&thrown, &JsValue::from_str("code"), &JsValue::from_str(error.code()));
-    thrown.into()
 }

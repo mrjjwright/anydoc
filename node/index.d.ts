@@ -22,6 +22,9 @@ export type ConvertErrorCode =
  * Apply edits in the supplied order. A structural edit must be the final edit:
  * it can invalidate source-order paths, so accepting a later locator would be
  * pretending stale evidence was safe.
+ *
+ * The rule, the dispatch and the XLSX cell-edit coalescing live in
+ * `anydoc::bindings`, so this and the wasm package answer identically.
  */
 export declare function applyEdits(bytes: Uint8Array, edits: Array<BatchEdit>): WriteResult
 
@@ -247,11 +250,7 @@ export declare const enum Format {
   doc = 'doc',
   docx = 'docx',
   odt = 'odt',
-  /**
-   * Converted with pdf-inspector, which emits Markdown directly:
-   * `toDocument` is unsupported for PDFs. Scanned or image-only PDFs
-   * (needing OCR) error as unsupported.
-   */
+  /** Parsed with pdf-inspector into the shared document model. */
   pdf = 'pdf',
   ppt = 'ppt',
   pptx = 'pptx',
@@ -764,9 +763,6 @@ export interface TextProjection {
 /**
  * Parse an in-memory document into the document model, which also carries
  * the embedded assets. Without a format, it is detected from the content.
- *
- * Unsupported for `pdf`: PDF conversion produces Markdown directly and has
- * no document-model form; use `toMarkdownBytes`.
  *
  * Rejects with an `Error` carrying a `ConvertErrorCode` on `code`.
  */

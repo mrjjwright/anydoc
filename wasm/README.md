@@ -70,6 +70,30 @@ node --test wasm/test.mjs
 
 This produces the npm package in `wasm/pkg/`: the module, the JS glue, and TypeScript definitions. Publishing runs from [`../.github/workflows/release.yml`](../.github/workflows/release.yml) on release tags.
 
+### The Node build
+
+The browser build above is what the demo page and npm use. Node consumers — a
+server, an Electron main process, a `worker_threads` pool — want the nodejs
+target instead: it is a plain CommonJS module, so `require` is enough and there
+is no `init()` to await.
+
+```bash
+wasm-pack build wasm --release --target nodejs --out-dir pkg-node --out-name anydoc_wasm
+node --test wasm/test-node.mjs
+```
+
+`wasm/test-node.mjs` is the Node bindings' own suite (`node/test.mjs`) run
+against that package, minus the cases that need a filesystem or the CLI.
+
+`getrandom` needs its `wasm_js` backend on wasm32. Nothing sets it here on
+purpose: `pdf-inspector` already selects `lopdf`'s `wasm_js` feature for
+wasm32, and that pulls the same backend in through this crate's dependency on
+it. Check it with:
+
+```bash
+cargo tree -p anydoc-wasm --target wasm32-unknown-unknown -e features -i getrandom
+```
+
 ## Demo page
 
 `www/` holds the static demo site, which imports the module from `www/pkg/`. Build into that directory, then serve `www/`:
