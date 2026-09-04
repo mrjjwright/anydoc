@@ -114,6 +114,19 @@ fn parse_with_source_kind(
                 visibility,
                 protected: false,
                 data_validation_count: 0,
+                data_validations: Vec::new(),
+                conditional_formats: Vec::new(),
+                merges: Vec::new(),
+                frozen_rows: 0,
+                frozen_columns: 0,
+                tab_color: String::new(),
+                show_grid_lines: true,
+                default_row_height: None,
+                default_column_width: None,
+                notes: Vec::new(),
+                comments: Vec::new(),
+                drawings: Vec::new(),
+                sparklines: Vec::new(),
             }),
         });
         let sheet_part = xlsx_parts.get(name).cloned().unwrap_or_else(|| name.clone());
@@ -138,7 +151,14 @@ fn parse_with_source_kind(
         // per-cell address string and nothing indexes a cell the grid will
         // never ask about.
         let sheet_evidence = if source_format == "xlsx" {
-            append_xlsx_sheet_evidence(bytes, &sheet_part, sheet_index as u32, used, &mut source)?
+            append_xlsx_sheet_evidence(
+                bytes,
+                &sheet_part,
+                &name,
+                sheet_index as u32,
+                used,
+                &mut source,
+            )?
         } else {
             XlsxSheetEvidence::default()
         };
@@ -373,6 +393,19 @@ fn xlsx_styles(bytes: &[u8]) -> Result<Vec<SpreadsheetCellStyle>, ConvertError> 
                     .and_then(|value| value.parse().ok()),
                 bold: font.is_some_and(|node| node.find(MAIN, "b").is_some()),
                 italic: font.is_some_and(|node| node.find(MAIN, "i").is_some()),
+                font_color: font
+                    .and_then(|node| node.find(MAIN, "color"))
+                    .map(|node| match (node.attr(MAIN, "rgb"), node.attr(MAIN, "theme")) {
+                        (Some(rgb), _) => rgb.to_owned(),
+                        (None, Some(theme)) => format!("theme:{theme}"),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default(),
+                underline: font
+                    .and_then(|node| node.find(MAIN, "u"))
+                    .map(|node| node.attr(MAIN, "val").unwrap_or("single").to_owned())
+                    .unwrap_or_default(),
+                strike: font.is_some_and(|node| node.find(MAIN, "strike").is_some()),
                 fill: fill.map(xlsx_element_summary).unwrap_or_default(),
                 border: border.map(xlsx_element_summary).unwrap_or_default(),
                 horizontal_alignment: alignment
@@ -386,6 +419,17 @@ fn xlsx_styles(bytes: &[u8]) -> Result<Vec<SpreadsheetCellStyle>, ConvertError> 
                 wrap_text: alignment
                     .and_then(|node| node.attr(MAIN, "wrapText"))
                     .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+                shrink_to_fit: alignment
+                    .and_then(|node| node.attr(MAIN, "shrinkToFit"))
+                    .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+                text_rotation: alignment
+                    .and_then(|node| node.attr(MAIN, "textRotation"))
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+                indent: alignment
+                    .and_then(|node| node.attr(MAIN, "indent"))
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
                 locked: protection.and_then(|node| xlsx_bool_attr(node, MAIN, "locked")),
                 hidden: protection.and_then(|node| xlsx_bool_attr(node, MAIN, "hidden")),
             }
@@ -520,9 +564,114 @@ impl Default for XlsxSheetEvidence {
 /// element count follows the declared grid rather than the content - Excel
 /// writes a `<c>` for every cell a sheet has ever styled - so it is never
 /// held as a tree.
+/// The notes, comment threads and drawings one worksheet owns.
+///
+/// The parts are found through the worksheet's own relationships, read once
+/// each, and reported as one line per object. Each of them is as small as the
+/// objects on the sheet, so this costs what the sheet's furniture costs and
+/// nothing per cell.
+#[allow(clippy::type_complexity)]
+fn read_sheet_objects(
+    package: &mut Package,
+    part: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), ConvertError> {
+    const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const THREADED: &str =
+        "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
+    const SPREADSHEET_DRAWING: &str =
+        "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+    let base = part.trim_start_matches("xl/worksheets/").trim_end_matches(".xml");
+    let rels_part = format!("xl/worksheets/_rels/{base}.xml.rels");
+    let Some(rels) = package.part(&rels_part)? else {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    };
+    let rels = crate::package::xml::parse_xml(&rels)?;
+    let mut comments_part = String::new();
+    let mut threaded_part = String::new();
+    let mut drawing_part = String::new();
+    for relationship in rels.descendants(RELS, "Relationship") {
+        let kind = relationship.attr_any("Type").unwrap_or("");
+        let target = relationship.attr_any("Target").unwrap_or("");
+        let resolved = if let Some(rest) = target.strip_prefix("../") {
+            format!("xl/{rest}")
+        } else if target.starts_with('/') {
+            target.trim_start_matches('/').to_string()
+        } else {
+            format!("xl/worksheets/{target}")
+        };
+        if kind.ends_with("/comments") {
+            comments_part = resolved;
+        } else if kind.ends_with("/threadedComment") {
+            threaded_part = resolved;
+        } else if kind.ends_with("/drawing") {
+            drawing_part = resolved;
+        }
+    }
+
+    // Which cells carry a thread rather than a plain note, and whether the
+    // thread is resolved. One pass, keyed by cell.
+    let mut threads: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    if !threaded_part.is_empty()
+        && let Some(bytes) = package.part(&threaded_part)?
+    {
+        let root = crate::package::xml::parse_xml(&bytes)?;
+        for comment in root.descendants(THREADED, "threadedComment") {
+            let cell = comment.attr_any("ref").unwrap_or("").to_string();
+            let done = comment.attr_any("done").is_some_and(|value| value == "1");
+            let entry = threads.entry(cell).or_insert(false);
+            *entry = *entry || done;
+        }
+    }
+
+    let mut notes = Vec::new();
+    let mut comments = Vec::new();
+    if !comments_part.is_empty()
+        && let Some(bytes) = package.part(&comments_part)?
+    {
+        let root = crate::package::xml::parse_xml(&bytes)?;
+        let authors: Vec<String> =
+            root.descendants(MAIN, "author").map(|node| node.text()).collect();
+        for comment in root.descendants(MAIN, "comment") {
+            let cell = comment.attr_any("ref").unwrap_or("").to_string();
+            let author_id: usize =
+                comment.attr_any("authorId").and_then(|value| value.parse().ok()).unwrap_or(0);
+            let author = authors.get(author_id).cloned().unwrap_or_default();
+            let text = comment.text().replace('\n', " / ");
+            match threads.get(&cell) {
+                Some(done) => comments.push(format!(
+                    "{cell}|{author}|{}|{text}",
+                    if *done { "done" } else { "open" }
+                )),
+                None => notes.push(format!("{cell}|{author}|{text}")),
+            }
+        }
+    }
+
+    let mut drawings = Vec::new();
+    if !drawing_part.is_empty()
+        && let Some(bytes) = package.part(&drawing_part)?
+    {
+        let root = crate::package::xml::parse_xml(&bytes)?;
+        for (kind, element) in [("image", "pic"), ("shape", "sp"), ("chart", "graphicFrame")] {
+            for object in root.descendants(SPREADSHEET_DRAWING, element) {
+                let name = object
+                    .descendants(SPREADSHEET_DRAWING, "cNvPr")
+                    .next()
+                    .and_then(|node| node.attr_any("name"))
+                    .unwrap_or("")
+                    .to_string();
+                drawings.push(format!("{kind}|{name}"));
+            }
+        }
+    }
+    Ok((notes, comments, drawings))
+}
+
 fn append_xlsx_sheet_evidence(
     bytes: &[u8],
     part: &str,
+    sheet_name: &str,
     sheet_index: u32,
     used: Option<((u32, u32), (u32, u32))>,
     source: &mut SourceMap,
@@ -532,11 +681,35 @@ fn append_xlsx_sheet_evidence(
     let mut protected = false;
     let mut declares_formulas = false;
     let mut data_validation_count = 0u32;
+    let mut data_validations: Vec<String> = Vec::new();
+    let mut conditional_formats: Vec<String> = Vec::new();
+    let mut conditional_sqref = String::new();
+    let mut merges: Vec<String> = Vec::new();
+    let mut frozen_rows = 0u32;
+    let mut frozen_columns = 0u32;
+    let mut tab_color = String::new();
+    let mut show_grid_lines = true;
+    let mut default_row_height: Option<f64> = None;
+    let mut default_column_width: Option<f64> = None;
+    let mut first_sheet_view = true;
+    // A validation's bounds and its list source are child elements, not
+    // attributes, so the stream remembers which one it is inside and the text
+    // visitor finishes the line the element visitor started.
+    let mut inside_validation_formula = 0u8;
+    let mut in_data_validation = false;
+    // Sparklines live in the worksheet's own extension list, so they come out
+    // of the same pass as the cells rather than costing a second one.
+    const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+    const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
+    let mut sparklines: Vec<String> = Vec::new();
+    let mut sparkline_type = String::new();
+    let mut sparkline_source = String::new();
+    let mut sparkline_sqref = String::new();
+    let mut inside_sparkline_field = 0u8;
     // Numeric keys, and only the used range: a cell that exists to carry a
     // fill colour must cost neither an owned address string nor a slot in
     // this index.
     let mut cells: HashMap<(u32, u32), Option<u32>> = HashMap::new();
-    let mut rows: Vec<SpreadsheetRowSource> = Vec::new();
     let mut columns: Vec<SpreadsheetColumnSource> = Vec::new();
     let mut outside_used_range: Vec<((u32, u32), Option<u32>)> = Vec::new();
     // A cell outside the used range earns a place in `outside_used_range` by
@@ -544,56 +717,200 @@ fn append_xlsx_sheet_evidence(
     // The stream reports element starts, so the cell waits here until either
     // its first child arrives or the next cell begins.
     let mut awaiting_content: Option<((u32, u32), Option<u32>)> = None;
-    crate::package::xml::for_each_element(&package.required_part(part)?, |element| {
-        if element.is(MAIN, "c") {
-            awaiting_content = None;
-            let Some((first, last)) = used else { return Ok(()) };
-            let Some(reference) = element.attr(MAIN, "r") else { return Ok(()) };
-            let Ok((row, column)) = parse_a1_address(&reference) else { return Ok(()) };
-            let style = element.attr(MAIN, "s").and_then(|value| value.parse().ok());
-            if row >= first.0 && row <= last.0 && column >= first.1 && column <= last.1 {
-                cells.insert((row, column), style);
-            } else {
-                awaiting_content = Some(((row, column), style));
+    crate::package::xml::for_each_element_and_text_with_ends(
+        &package.required_part(part)?,
+        &[b"formula1", b"formula2", b"dataValidation", b"f", b"sqref"],
+        |node| {
+            use crate::package::xml::StreamNode;
+            let element = match node {
+                StreamNode::Text(run) => {
+                    if inside_validation_formula == 1
+                        && let Some(line) = data_validations.last_mut()
+                    {
+                        line.push_str(&run.text());
+                    } else if inside_sparkline_field == 1 {
+                        sparkline_source.push_str(&run.text());
+                    } else if inside_sparkline_field == 2 {
+                        sparkline_sqref.push_str(&run.text());
+                    }
+                    return Ok(());
+                }
+                StreamNode::End(local) => {
+                    if matches!(local, b"formula1" | b"formula2") {
+                        inside_validation_formula = 0;
+                    } else if local == b"dataValidation" {
+                        in_data_validation = false;
+                    } else if local == b"f" && inside_sparkline_field == 1 {
+                        inside_sparkline_field = 0;
+                    } else if local == b"sqref" && inside_sparkline_field == 2 {
+                        inside_sparkline_field = 0;
+                        sparklines
+                            .push(format!("{sparkline_type}|{sparkline_source}|{sparkline_sqref}"));
+                    }
+                    return Ok(());
+                }
+                StreamNode::Element(element) => element,
+            };
+            if element.is(MAIN, "formula1") || element.is(MAIN, "formula2") {
+                // Only a validation's own formula counts; a cfRule has them too.
+                inside_validation_formula = if in_data_validation { 1 } else { 0 };
+                if inside_validation_formula == 1
+                    && let Some(line) = data_validations.last_mut()
+                {
+                    line.push('|');
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if let Some(cell) = awaiting_content.take()
-            && !element.is(MAIN, "row")
-        {
-            outside_used_range.push(cell);
-        }
-        if element.is(MAIN, "row") {
-            rows.push(SpreadsheetRowSource {
-                row: element.attr(MAIN, "r").and_then(|value| value.parse().ok()).unwrap_or(0),
-                height: element.attr(MAIN, "ht").and_then(|value| value.parse().ok()),
-                hidden: xlsx_stream_bool(element, MAIN, "hidden"),
-                outline_level: element
-                    .attr(MAIN, "outlineLevel")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0),
-            });
-        } else if element.is(MAIN, "col") {
-            let min = element.attr(MAIN, "min").and_then(|value| value.parse().ok()).unwrap_or(0);
-            columns.push(SpreadsheetColumnSource {
-                min,
-                max: element.attr(MAIN, "max").and_then(|value| value.parse().ok()).unwrap_or(min),
-                width: element.attr(MAIN, "width").and_then(|value| value.parse().ok()),
-                hidden: xlsx_stream_bool(element, MAIN, "hidden"),
-                outline_level: element
-                    .attr(MAIN, "outlineLevel")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0),
-            });
-        } else if element.is(MAIN, "f") {
-            declares_formulas = true;
-        } else if element.is(MAIN, "sheetProtection") {
-            protected = true;
-        } else if element.is(MAIN, "dataValidation") {
-            data_validation_count += 1;
-        }
-        Ok(())
-    })?;
+            if element.is(XM, "f") {
+                inside_sparkline_field = 1;
+                sparkline_source.clear();
+                return Ok(());
+            }
+            if element.is(XM, "sqref") {
+                inside_sparkline_field = 2;
+                sparkline_sqref.clear();
+                return Ok(());
+            }
+            if element.is(X14, "sparklineGroup") {
+                sparkline_type = element.attr(X14, "type").unwrap_or_else(|| "line".into());
+            }
+            if element.is(MAIN, "c") {
+                awaiting_content = None;
+                let Some((first, last)) = used else { return Ok(()) };
+                let Some(reference) = element.attr_unqualified_bytes(b"r") else { return Ok(()) };
+                let position = if reference.contains(&b'&') {
+                    element
+                        .attr(MAIN, "r")
+                        .and_then(|value| parse_a1_address_bytes(value.as_bytes()).ok())
+                } else {
+                    parse_a1_address_bytes(&reference).ok()
+                };
+                let Some((row, column)) = position else { return Ok(()) };
+                let style = element.attr_unqualified_bytes(b"s").and_then(|value| {
+                    if value.contains(&b'&') {
+                        element.attr(MAIN, "s")?.parse().ok()
+                    } else {
+                        std::str::from_utf8(&value).ok()?.parse().ok()
+                    }
+                });
+                if row >= first.0 && row <= last.0 && column >= first.1 && column <= last.1 {
+                    if style.is_some() {
+                        cells.insert((row, column), style);
+                    }
+                } else {
+                    awaiting_content = Some(((row, column), style));
+                }
+                return Ok(());
+            }
+            if let Some(cell) = awaiting_content.take()
+                && !element.is(MAIN, "row")
+            {
+                outside_used_range.push(cell);
+            }
+            if element.is(MAIN, "row") {
+                let row = SpreadsheetRowSource {
+                    row: element
+                        .attr_unqualified_bytes(b"r")
+                        .and_then(|value| std::str::from_utf8(&value).ok()?.parse().ok())
+                        .unwrap_or(0),
+                    height: element.attr(MAIN, "ht").and_then(|value| value.parse().ok()),
+                    hidden: xlsx_stream_bool(element, MAIN, "hidden"),
+                    outline_level: element
+                        .attr(MAIN, "outlineLevel")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0),
+                };
+                let number = row.row;
+                source.nodes.push(SourceNode {
+                    locator: SourceLocator {
+                        format: "xlsx".into(),
+                        part: part.into(),
+                        kind: SourceNodeKind::Row,
+                        native_id: Some(number.to_string()),
+                        native_name: None,
+                        path: vec![sheet_index, number.saturating_sub(1)],
+                    },
+                    text: None,
+                    metadata: Some(SourceMetadata::SpreadsheetRow(row)),
+                });
+            } else if element.is(MAIN, "col") {
+                let min =
+                    element.attr(MAIN, "min").and_then(|value| value.parse().ok()).unwrap_or(0);
+                columns.push(SpreadsheetColumnSource {
+                    min,
+                    max: element
+                        .attr(MAIN, "max")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(min),
+                    width: element.attr(MAIN, "width").and_then(|value| value.parse().ok()),
+                    hidden: xlsx_stream_bool(element, MAIN, "hidden"),
+                    outline_level: element
+                        .attr(MAIN, "outlineLevel")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0),
+                });
+            } else if element.is(MAIN, "f") {
+                declares_formulas = true;
+            } else if element.is(MAIN, "sheetProtection") {
+                protected = true;
+            } else if element.is(MAIN, "dataValidation") {
+                data_validation_count += 1;
+                in_data_validation = true;
+                // The rule is projected as one line rather than a tree: an author
+                // reads it to check the rule landed, and the writer states it whole.
+                data_validations.push(format!(
+                    "{}|{}|{}",
+                    element.attr(MAIN, "sqref").unwrap_or_default(),
+                    element.attr(MAIN, "type").unwrap_or_default(),
+                    element.attr(MAIN, "operator").unwrap_or_default(),
+                ));
+            } else if element.is(MAIN, "conditionalFormatting") {
+                conditional_sqref = element.attr(MAIN, "sqref").unwrap_or_default();
+            } else if element.is(MAIN, "cfRule") {
+                conditional_formats.push(format!(
+                    "{conditional_sqref}|{}|{}|{}|{}",
+                    element.attr(MAIN, "type").unwrap_or_default(),
+                    element.attr(MAIN, "operator").unwrap_or_default(),
+                    element.attr(MAIN, "priority").unwrap_or_default(),
+                    element.attr(MAIN, "text").unwrap_or_default(),
+                ));
+            } else if element.is(MAIN, "mergeCell") {
+                if let Some(reference) = element.attr(MAIN, "ref") {
+                    merges.push(reference);
+                }
+            } else if element.is(MAIN, "tabColor") {
+                if let Some(value) = element.attr(MAIN, "rgb") {
+                    tab_color = value;
+                }
+            } else if element.is(MAIN, "sheetFormatPr") {
+                default_row_height =
+                    element.attr(MAIN, "defaultRowHeight").and_then(|value| value.parse().ok());
+                default_column_width =
+                    element.attr(MAIN, "defaultColWidth").and_then(|value| value.parse().ok());
+            } else if element.is(MAIN, "sheetView") {
+                if first_sheet_view {
+                    first_sheet_view = false;
+                    show_grid_lines = element
+                        .attr(MAIN, "showGridLines")
+                        .map(|value| matches!(value.as_ref(), "1" | "true"))
+                        .unwrap_or(true);
+                }
+            } else if element.is(MAIN, "pane") {
+                // Only a frozen pane names rows and columns the sheet holds still.
+                if element.attr(MAIN, "state").is_some_and(|state| state.starts_with("frozen")) {
+                    frozen_columns = element
+                        .attr(MAIN, "xSplit")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
+                    frozen_rows = element
+                        .attr(MAIN, "ySplit")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+            Ok(())
+        },
+    )?;
     if let Some(node) = source
         .nodes
         .iter_mut()
@@ -603,27 +920,40 @@ fn append_xlsx_sheet_evidence(
         if let Some(SourceMetadata::Sheet {
             protected: sheet_protected,
             data_validation_count: validation_count,
+            data_validations: sheet_validations,
+            conditional_formats: sheet_conditional_formats,
+            merges: sheet_merges,
+            frozen_rows: sheet_frozen_rows,
+            frozen_columns: sheet_frozen_columns,
+            tab_color: sheet_tab_color,
+            show_grid_lines: sheet_grid_lines,
+            default_row_height: sheet_row_height,
+            default_column_width: sheet_column_width,
+            notes: sheet_notes,
+            comments: sheet_comments,
+            drawings: sheet_drawings,
+            sparklines: sheet_sparklines,
             ..
         }) = &mut node.metadata
         {
             *sheet_protected = protected;
             *validation_count = data_validation_count;
+            *sheet_validations = data_validations;
+            *sheet_conditional_formats = conditional_formats;
+            *sheet_merges = merges;
+            *sheet_frozen_rows = frozen_rows;
+            *sheet_frozen_columns = frozen_columns;
+            *sheet_tab_color = tab_color;
+            *sheet_grid_lines = show_grid_lines;
+            *sheet_sparklines = sparklines;
+            let (found_notes, found_comments, found_drawings) =
+                read_sheet_objects(&mut package, part)?;
+            *sheet_notes = found_notes;
+            *sheet_comments = found_comments;
+            *sheet_drawings = found_drawings;
+            *sheet_row_height = default_row_height;
+            *sheet_column_width = default_column_width;
         }
-    }
-    for row in rows {
-        let number = row.row;
-        source.nodes.push(SourceNode {
-            locator: SourceLocator {
-                format: "xlsx".into(),
-                part: part.into(),
-                kind: SourceNodeKind::Row,
-                native_id: Some(number.to_string()),
-                native_name: None,
-                path: vec![sheet_index, number.saturating_sub(1)],
-            },
-            text: None,
-            metadata: Some(SourceMetadata::SpreadsheetRow(row)),
-        });
     }
     for (index, column) in columns.into_iter().enumerate() {
         let (min, max) = (column.min, column.max);
@@ -656,6 +986,13 @@ fn append_xlsx_sheet_evidence(
             table.first_descendant(MAIN, "table").unwrap_or(&table)
         };
         let name = table_node.attr_any("name").unwrap_or("").to_string();
+        let columns: Vec<String> = table_node
+            .descendants(MAIN, "tableColumn")
+            .map(|column| column.attr_any("name").unwrap_or("").to_string())
+            .collect();
+        let count = |attr: &str, default: u32| {
+            table_node.attr_any(attr).and_then(|value| value.parse::<u32>().ok()).unwrap_or(default)
+        };
         source.nodes.push(SourceNode {
             locator: SourceLocator {
                 format: "xlsx".into(),
@@ -670,6 +1007,21 @@ fn append_xlsx_sheet_evidence(
                 name,
                 display_name: table_node.attr_any("displayName").unwrap_or("").into(),
                 reference: table_node.attr_any("ref").unwrap_or("").into(),
+                sheet_name: sheet_name.to_string(),
+                style: table_node
+                    .first_descendant(MAIN, "tableStyleInfo")
+                    .and_then(|info| info.attr_any("name"))
+                    .unwrap_or("")
+                    .into(),
+                show_headers: count("headerRowCount", 1) > 0,
+                show_totals: count("totalsRowCount", 0) > 0,
+                show_banded_columns: table_node
+                    .first_descendant(MAIN, "tableStyleInfo")
+                    .and_then(|info| info.attr_any("showColumnStripes"))
+                    .map(|value| value != "0")
+                    .unwrap_or(false),
+                show_filter_button: table_node.first_descendant(MAIN, "autoFilter").is_some(),
+                columns,
             }),
         });
     }
@@ -722,26 +1074,28 @@ fn a1_address(row: u32, column: u32) -> String {
     format!("{letters}{}", row as u64 + 1)
 }
 
-fn parse_a1_address(address: &str) -> Result<(u32, u32), ConvertError> {
+fn parse_a1_address_bytes(address: &[u8]) -> Result<(u32, u32), ConvertError> {
     let split = address
-        .find(|character: char| character.is_ascii_digit())
-        .ok_or_else(|| ConvertError::malformed(format!("invalid XLSX cell address {address}")))?;
+        .iter()
+        .position(u8::is_ascii_digit)
+        .ok_or_else(|| ConvertError::malformed("invalid XLSX cell address"))?;
     let (letters, digits) = address.split_at(split);
     let mut column = 0u32;
-    for byte in letters.bytes() {
+    for &byte in letters {
         if !byte.is_ascii_alphabetic() {
-            return Err(ConvertError::malformed(format!("invalid XLSX cell address {address}")));
+            return Err(ConvertError::malformed("invalid XLSX cell address"));
         }
         column = column
             .checked_mul(26)
             .and_then(|value| value.checked_add(u32::from(byte.to_ascii_uppercase() - b'A' + 1)))
             .ok_or_else(|| ConvertError::malformed("XLSX column address overflow"))?;
     }
-    let row: u32 = digits
-        .parse()
-        .map_err(|_| ConvertError::malformed(format!("invalid XLSX cell address {address}")))?;
+    let row: u32 = std::str::from_utf8(digits)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| ConvertError::malformed("invalid XLSX cell address"))?;
     if row == 0 || column == 0 {
-        return Err(ConvertError::malformed(format!("invalid XLSX cell address {address}")));
+        return Err(ConvertError::malformed("invalid XLSX cell address"));
     }
     Ok((row - 1, column - 1))
 }
@@ -1080,5 +1434,164 @@ mod tests {
             Some(SourceMetadata::Workbook { ref format, .. }) if format == "xls"
         ));
         assert!(parsed.source.nodes.iter().all(|node| node.locator.format == "xls"));
+    }
+}
+
+#[cfg(test)]
+mod reading_cost_tests {
+    //! Reading a worksheet costs what its content costs.
+    //!
+    //! The reader now sees text runs as well as elements, so that a
+    //! validation's `<formula1>` can be read back, and every cell value in the
+    //! workbook is a text run. These prove the run visitor stays free: cost
+    //! grows with the cells and rules the sheet actually holds, and one large
+    //! sheet reads inside a hard budget on a thread that is killed if it does
+    //! not.
+
+    use std::io::{Cursor, Write};
+    use std::time::{Duration, Instant};
+
+    const KILL: Duration = Duration::from_secs(20);
+    const BUDGET: Duration = Duration::from_secs(3);
+
+    fn fastest(label: &'static str, runs: u32, work: impl Fn() + Send + 'static) -> Duration {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut best = Duration::MAX;
+            for _ in 0..runs {
+                let started = Instant::now();
+                work();
+                best = best.min(started.elapsed());
+            }
+            let _ = sender.send(best);
+        });
+        match receiver.recv_timeout(KILL) {
+            Ok(elapsed) => elapsed,
+            Err(_) => {
+                eprintln!("{label} did not finish within {KILL:?}; killing the run");
+                std::process::exit(101);
+            }
+        }
+    }
+
+    /// One sheet of `cells` inline-string cells and `rules` list validations.
+    fn workbook(cells: u32, rules: u32) -> Vec<u8> {
+        let mut sheet = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData>"#,
+        );
+        let rows = cells.div_ceil(2);
+        for row in 1..=rows {
+            if row == 1 {
+                sheet.push_str(
+                    r#"<row r="1"><c r="A1" s="&#48;" t="inlineStr"><is><t>Status 1</t></is></c><c r="B1"><v>1</v></c></row>"#,
+                );
+            } else {
+                sheet.push_str(&format!(
+                    r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>Status {row}</t></is></c><c r="B{row}"><v>{row}</v></c></row>"#
+                ));
+            }
+        }
+        sheet.push_str("</sheetData>");
+        if rules > 0 {
+            sheet.push_str(&format!(r#"<dataValidations count="{rules}">"#));
+            for row in 1..=rules {
+                if row == 1 {
+                    sheet.push_str(
+                        r#"<dataValidation type="list" allowBlank="1" sqref="C1"><formula1>"Won&amp;<![CDATA[Lost]]>&#44;Open"</formula1>
+                            <formula2><![CDATA[10]]>&#x2B;5</formula2></dataValidation>"#,
+                    );
+                } else {
+                    sheet.push_str(&format!(
+                        r#"<dataValidation type="list" allowBlank="1" sqref="C{row}"><formula1>"Won,Lost,Open"</formula1></dataValidation>"#
+                    ));
+                }
+            }
+            sheet.push_str("</dataValidations>");
+        }
+        sheet.push_str(
+            r#"<extLst><ext><x14:sparklineGroups><x14:sparklineGroup type="column"><x14:sparklines><x14:sparkline>
+                <xm:f>Data!A1&amp;<![CDATA[:A]]>&#50;</xm:f>
+                <xm:sqref>D<![CDATA[4]]></xm:sqref>
+            </x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>"#,
+        );
+        sheet.push_str("</worksheet>");
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        {
+            let mut add = |name: &str, body: &[u8]| {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(body).unwrap();
+            };
+            add("[Content_Types].xml", br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#);
+            add("_rels/.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#);
+            add("xl/workbook.xml", br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#);
+            add("xl/_rels/workbook.xml.rels", br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#);
+            add("xl/styles.xml", br#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><name val="Aptos"/><sz val="11"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>"#);
+            add("xl/worksheets/sheet1.xml", sheet.as_bytes());
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_validation_reads_its_list_source_back() {
+        let bytes = workbook(4, 2);
+        let read = super::parse_with_source(&bytes).expect("read");
+        let sheet = read
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == crate::model::SourceNodeKind::Sheet)
+            .expect("a sheet");
+        let Some(crate::model::SourceMetadata::Sheet { data_validations, sparklines, .. }) =
+            &sheet.metadata
+        else {
+            panic!("the sheet carries no metadata");
+        };
+        assert_eq!(data_validations.len(), 2);
+        assert_eq!(data_validations[0], "C1|list||\"Won&Lost,Open\"|10+5");
+        assert_eq!(sparklines, &["column|Data!A1&:A2|D4"]);
+        let cell = read
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.native_id.as_deref() == Some("A1"))
+            .expect("entity-encoded A1 cell");
+        let Some(crate::model::SourceMetadata::Cell(cell)) = &cell.metadata else {
+            panic!("A1 has no cell metadata");
+        };
+        assert_eq!(cell.style_index, Some(0));
+    }
+
+    #[test]
+    fn reading_cost_stays_proportional_to_the_cells_and_rules() {
+        let mut previous: Option<(u32, Duration)> = None;
+        for cells in [2_000u32, 4_000, 8_000, 16_000] {
+            let bytes = workbook(cells, cells / 100);
+            let elapsed = fastest("reading", 3, move || {
+                super::parse_with_source(&bytes).expect("read");
+            });
+            println!("{cells} cells: {elapsed:?}");
+            if let Some((before, was)) = previous {
+                let growth = elapsed.as_secs_f64() / was.as_secs_f64().max(1e-9);
+                assert!(
+                    growth < 3.0,
+                    "doubling from {before} to {cells} cells multiplied reading by {growth:.1}x \
+                     ({was:?} -> {elapsed:?}); the work is super-linear in the content"
+                );
+            }
+            previous = Some((cells, elapsed));
+        }
+    }
+
+    #[test]
+    fn a_large_sheet_reads_within_a_bounded_time() {
+        let bytes = workbook(120_000, 2_000);
+        let elapsed = fastest("large sheet", 1, move || {
+            super::parse_with_source(&bytes).expect("read");
+        });
+        assert!(
+            elapsed < BUDGET,
+            "reading 120,000 cells and 2,000 validations took {elapsed:?}, over the {BUDGET:?} budget"
+        );
     }
 }

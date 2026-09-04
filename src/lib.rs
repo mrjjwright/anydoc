@@ -13,6 +13,8 @@ pub mod office_read;
 pub mod presentation;
 pub mod presentation_analysis;
 pub mod spreadsheet;
+pub mod spreadsheet_drawing;
+pub mod spreadsheet_plan;
 
 mod error;
 mod formats;

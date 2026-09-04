@@ -257,6 +257,23 @@ pub struct SourceMetadata {
     pub visibility: Option<String>,
     pub protected: Option<bool>,
     pub data_validation_count: Option<u32>,
+    pub data_validations: Option<Vec<String>>,
+    pub conditional_formats: Option<Vec<String>>,
+    /// Plain notes, one entry each, as `cell|author|text`.
+    pub notes: Option<Vec<String>>,
+    /// Comment threads, one entry each, as `cell|author|done|text`.
+    pub comments: Option<Vec<String>>,
+    /// Pictures, shapes and charts, one entry each, as `kind|name`.
+    pub drawings: Option<Vec<String>>,
+    /// Sparkline groups, one entry each, as `type|source|cell`.
+    pub sparklines: Option<Vec<String>>,
+    pub merges: Option<Vec<String>>,
+    pub frozen_rows: Option<u32>,
+    pub frozen_columns: Option<u32>,
+    pub tab_color: Option<String>,
+    pub show_grid_lines: Option<bool>,
+    pub default_row_height: Option<f64>,
+    pub default_column_width: Option<f64>,
     pub address: Option<String>,
     pub raw_value: Option<String>,
     pub displayed_value: Option<String>,
@@ -275,6 +292,13 @@ pub struct SourceMetadata {
     pub local_sheet_id: Option<u32>,
     pub display_name: Option<String>,
     pub reference: Option<String>,
+    pub sheet_name: Option<String>,
+    pub table_style: Option<String>,
+    pub show_headers: Option<bool>,
+    pub show_totals: Option<bool>,
+    pub show_banded_columns: Option<bool>,
+    pub show_filter_button: Option<bool>,
+    pub table_columns: Option<Vec<String>>,
     pub subject: Option<String>,
     pub relationship_type: Option<String>,
     pub shape_kind: Option<String>,
@@ -325,11 +349,17 @@ pub struct SpreadsheetCellStyle {
     pub font_size: Option<f64>,
     pub bold: bool,
     pub italic: bool,
+    pub font_color: String,
+    pub underline: String,
+    pub strike: bool,
     pub fill: String,
     pub border: String,
     pub horizontal_alignment: String,
     pub vertical_alignment: String,
     pub wrap_text: bool,
+    pub shrink_to_fit: bool,
+    pub text_rotation: i32,
+    pub indent: u32,
     pub locked: Option<bool>,
     pub hidden: Option<bool>,
 }
@@ -680,6 +710,39 @@ pub fn xlsx_inspect_workbook_constraints(bytes: Uint8Array) -> Result<XlsxWorkbo
         .map_err(native_error)
 }
 
+/// One formula cell found by package inspection.
+#[napi(object)]
+pub struct XlsxFormulaInspection {
+    pub sheet: String,
+    pub address: String,
+    pub formula: String,
+}
+
+#[napi]
+pub fn xlsx_inspect_formulas(
+    bytes: Uint8Array,
+    sheet_name: Option<String>,
+    range: Option<String>,
+    max_results: Option<u32>,
+) -> Result<Vec<XlsxFormulaInspection>> {
+    anydoc::spreadsheet::xlsx_inspect_formulas(
+        &bytes,
+        sheet_name.as_deref(),
+        range.as_deref(),
+        max_results.unwrap_or(0),
+    )
+    .map(|rows| {
+        rows.into_iter()
+            .map(|row| XlsxFormulaInspection {
+                sheet: row.sheet,
+                address: row.address,
+                formula: row.formula,
+            })
+            .collect()
+    })
+    .map_err(native_error)
+}
+
 #[napi]
 pub fn xlsx_compare_packages(
     source: Uint8Array,
@@ -979,11 +1042,17 @@ fn cell_style(style: model::SpreadsheetCellStyle) -> SpreadsheetCellStyle {
         font_size: style.font_size,
         bold: style.bold,
         italic: style.italic,
+        font_color: style.font_color,
+        underline: style.underline,
+        strike: style.strike,
         fill: style.fill,
         border: style.border,
         horizontal_alignment: style.horizontal_alignment,
         vertical_alignment: style.vertical_alignment,
         wrap_text: style.wrap_text,
+        shrink_to_fit: style.shrink_to_fit,
+        text_rotation: style.text_rotation,
+        indent: style.indent,
         locked: style.locked,
         hidden: style.hidden,
     }
@@ -1052,13 +1121,45 @@ fn metadata(value: model::SourceMetadata) -> SourceMetadata {
             out.format = Some(format);
             out.capabilities = Some(capabilities);
         }
-        M::Sheet { order, name, visibility: v, protected, data_validation_count } => {
+        M::Sheet {
+            order,
+            name,
+            visibility: v,
+            protected,
+            data_validation_count,
+            data_validations,
+            conditional_formats,
+            merges,
+            frozen_rows,
+            frozen_columns,
+            tab_color,
+            show_grid_lines,
+            default_row_height,
+            default_column_width,
+            notes,
+            comments,
+            drawings,
+            sparklines,
+        } => {
             out.kind = "sheet".into();
+            out.notes = Some(notes);
+            out.comments = Some(comments);
+            out.drawings = Some(drawings);
+            out.sparklines = Some(sparklines);
             out.order = Some(order);
             out.name = Some(name);
             out.visibility = Some(visibility(v));
             out.protected = Some(protected);
             out.data_validation_count = Some(data_validation_count);
+            out.data_validations = Some(data_validations);
+            out.conditional_formats = Some(conditional_formats);
+            out.merges = Some(merges);
+            out.frozen_rows = Some(frozen_rows);
+            out.frozen_columns = Some(frozen_columns);
+            out.tab_color = Some(tab_color);
+            out.show_grid_lines = Some(show_grid_lines);
+            out.default_row_height = default_row_height;
+            out.default_column_width = default_column_width;
         }
         M::Cell(cell) => {
             out.kind = "cell".into();
@@ -1092,11 +1193,29 @@ fn metadata(value: model::SourceMetadata) -> SourceMetadata {
             out.formula = Some(formula);
             out.local_sheet_id = local_sheet_id;
         }
-        M::SpreadsheetTable { name, display_name, reference } => {
+        M::SpreadsheetTable {
+            name,
+            display_name,
+            reference,
+            sheet_name,
+            style,
+            show_headers,
+            show_totals,
+            show_banded_columns,
+            show_filter_button,
+            columns,
+        } => {
             out.kind = "spreadsheetTable".into();
             out.name = Some(name);
             out.display_name = Some(display_name);
             out.reference = Some(reference);
+            out.sheet_name = Some(sheet_name);
+            out.table_style = Some(style);
+            out.show_headers = Some(show_headers);
+            out.show_totals = Some(show_totals);
+            out.show_banded_columns = Some(show_banded_columns);
+            out.show_filter_button = Some(show_filter_button);
+            out.table_columns = Some(columns);
         }
         M::SpreadsheetUnsupported { subject, relationship_type } => {
             out.kind = "spreadsheetUnsupported".into();
@@ -2087,4 +2206,787 @@ pub fn apply_edits(bytes: Uint8Array, edits: Vec<BatchEdit>) -> Result<WriteResu
             })
             .collect(),
     })
+}
+
+// ============================================================================
+// THE SPREADSHEET PLAN — one ordered set of changes, one archive pass
+// ============================================================================
+
+/// One structural change to the workbook's sheet list.
+#[napi(object)]
+pub struct XlsxPlanSheetOp {
+    /// `add`, `rename`, `move` or `delete`.
+    pub operation: String,
+    pub name: String,
+    /// Required by `rename`.
+    pub new_name: Option<String>,
+    /// Required by `move`: the zero-based destination.
+    pub index: Option<u32>,
+}
+
+#[napi(object)]
+pub struct XlsxPlanBorderEdge {
+    /// OOXML border style name, or `none` to remove the edge.
+    pub style: String,
+    /// 8-digit ARGB.
+    pub color: Option<String>,
+}
+
+#[napi(object)]
+pub struct XlsxPlanFormat {
+    /// 8-digit ARGB solid fill, or `none` to clear it.
+    pub fill: Option<String>,
+    pub font_name: Option<String>,
+    pub font_size: Option<f64>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    /// `none`, `single` or `double`.
+    pub underline: Option<String>,
+    pub strike: Option<bool>,
+    /// 8-digit ARGB.
+    pub font_color: Option<String>,
+    pub number_format: Option<String>,
+    pub horizontal_alignment: Option<String>,
+    pub vertical_alignment: Option<String>,
+    pub wrap_text: Option<bool>,
+    pub shrink_to_fit: Option<bool>,
+    pub text_rotation: Option<i32>,
+    pub indent: Option<u32>,
+    pub border_top: Option<XlsxPlanBorderEdge>,
+    pub border_right: Option<XlsxPlanBorderEdge>,
+    pub border_bottom: Option<XlsxPlanBorderEdge>,
+    pub border_left: Option<XlsxPlanBorderEdge>,
+    pub border_diagonal: Option<XlsxPlanBorderEdge>,
+}
+
+#[napi(object)]
+pub struct XlsxPlanCell {
+    pub address: String,
+    /// `setString`, `setNumber`, `setBoolean`, `setFormula` or `clear`. Absent
+    /// when the plan only restyles the cell.
+    pub operation: Option<String>,
+    pub text: Option<String>,
+    pub number: Option<f64>,
+    pub boolean: Option<bool>,
+    pub format: Option<XlsxPlanFormat>,
+    pub clear_format: Option<bool>,
+}
+
+#[napi(object)]
+pub struct XlsxPlanRowHeight {
+    pub row: u32,
+    pub height: f64,
+}
+
+#[napi(object)]
+pub struct XlsxPlanColumnWidth {
+    pub column: u32,
+    pub width: f64,
+}
+
+#[napi(object)]
+pub struct XlsxPlanFreeze {
+    pub rows: u32,
+    pub columns: u32,
+}
+
+#[napi(object)]
+pub struct XlsxPlanSheetProperties {
+    pub visible: Option<bool>,
+    /// 8-digit ARGB.
+    pub tab_color: Option<String>,
+    pub show_grid_lines: Option<bool>,
+    pub default_row_height: Option<f64>,
+    pub default_column_width: Option<f64>,
+}
+
+/// One validation rule. An empty `kind` removes whatever sits at `sqref`.
+#[napi(object)]
+pub struct XlsxPlanValidation {
+    pub sqref: String,
+    /// `whole`, `decimal`, `list`, `date`, `time`, `textLength` or `custom`.
+    pub kind: String,
+    pub operator: Option<String>,
+    pub formula1: Option<String>,
+    pub formula2: Option<String>,
+    pub allow_blank: Option<bool>,
+    pub in_cell_drop_down: Option<bool>,
+    pub prompt_title: Option<String>,
+    pub prompt: Option<String>,
+    /// `stop`, `warning` or `information`.
+    pub error_style: Option<String>,
+    pub error_title: Option<String>,
+    pub error: Option<String>,
+}
+
+/// One threshold in a colour scale, data bar or icon set.
+#[napi(object)]
+pub struct XlsxPlanCfvo {
+    /// `min`, `max`, `num`, `percent`, `percentile` or `formula`.
+    pub kind: String,
+    pub value: Option<String>,
+}
+
+#[napi(object)]
+pub struct XlsxPlanConditionalFormat {
+    pub sqref: String,
+    /// The OOXML `cfRule` type.
+    pub kind: String,
+    pub operator: Option<String>,
+    pub formulas: Option<Vec<String>>,
+    pub text: Option<String>,
+    pub format: Option<XlsxPlanFormat>,
+    /// 8-digit ARGB colours.
+    pub colors: Option<Vec<String>>,
+    pub cfvos: Option<Vec<XlsxPlanCfvo>>,
+    pub icon_set: Option<String>,
+    pub show_value: Option<bool>,
+    pub reverse: Option<bool>,
+    pub rank: Option<u32>,
+    pub percent: Option<bool>,
+    pub bottom: Option<bool>,
+    pub above_average: Option<bool>,
+    pub time_period: Option<String>,
+    pub priority: Option<u32>,
+}
+
+/// Where a drawing sits, in zero-based cells with EMU offsets inside them.
+#[napi(object)]
+pub struct XlsxPlanAnchor {
+    pub from_row: u32,
+    pub from_column: u32,
+    pub from_row_offset: Option<i64>,
+    pub from_column_offset: Option<i64>,
+    pub to_row: Option<u32>,
+    pub to_column: Option<u32>,
+    pub to_row_offset: Option<i64>,
+    pub to_column_offset: Option<i64>,
+    pub one_cell: Option<bool>,
+    pub extent_cx: Option<i64>,
+    pub extent_cy: Option<i64>,
+}
+
+/// One picture. Absent bytes remove the picture the name points at.
+#[napi(object)]
+pub struct XlsxPlanImage {
+    pub name: String,
+    pub anchor: XlsxPlanAnchor,
+    pub alt: Option<String>,
+    pub bytes: Option<Uint8Array>,
+    /// `png`, `jpeg` or `jpg`.
+    pub extension: Option<String>,
+}
+
+/// One drawn shape. `remove` takes off the shape the name points at.
+#[napi(object)]
+pub struct XlsxPlanShape {
+    pub name: String,
+    pub anchor: XlsxPlanAnchor,
+    /// A DrawingML preset geometry, such as `rect` or `ellipse`.
+    pub geometry: Option<String>,
+    /// 8-digit ARGB.
+    pub fill: Option<String>,
+    /// 8-digit ARGB.
+    pub line_color: Option<String>,
+    /// Outline width in EMU.
+    pub line_width: Option<i64>,
+    pub text: Option<String>,
+    pub remove: Option<bool>,
+}
+
+/// One chart series, as references into the workbook.
+#[napi(object)]
+pub struct XlsxPlanChartSeries {
+    pub name: Option<String>,
+    pub name_is_reference: Option<bool>,
+    /// Categories, or the x values of a scatter.
+    pub categories: Option<String>,
+    pub values: Option<String>,
+    /// 8-digit ARGB.
+    pub color: Option<String>,
+}
+
+/// One chart. `remove` takes off the chart the name points at.
+#[napi(object)]
+pub struct XlsxPlanChart {
+    pub name: String,
+    pub anchor: XlsxPlanAnchor,
+    /// `bar`, `line`, `pie` or `scatter`.
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub series: Option<Vec<XlsxPlanChartSeries>>,
+    /// `l`, `t`, `r`, `b` or `tr`. Absent draws no legend.
+    pub legend: Option<String>,
+    pub x_axis_title: Option<String>,
+    pub y_axis_title: Option<String>,
+    pub data_labels: Option<bool>,
+    pub title_typeface: Option<String>,
+    pub title_font_size: Option<String>,
+    pub x_axis_number_format: Option<String>,
+    pub y_axis_number_format: Option<String>,
+    pub x_axis_typeface: Option<String>,
+    pub y_axis_typeface: Option<String>,
+    pub x_axis_font_size: Option<String>,
+    pub y_axis_font_size: Option<String>,
+    pub remove: Option<bool>,
+}
+
+/// One group of sparklines.
+#[napi(object)]
+pub struct XlsxPlanSparklineGroup {
+    /// `line`, `column` or `stacked`.
+    pub kind: String,
+    /// 8-digit ARGB.
+    pub color: Option<String>,
+    pub show_markers: Option<bool>,
+    pub line_weight: Option<String>,
+    pub display_hidden: Option<bool>,
+    pub negative_color: Option<String>,
+    pub axis_color: Option<String>,
+    pub markers_color: Option<String>,
+    pub first_marker_color: Option<String>,
+    pub last_marker_color: Option<String>,
+    pub high_marker_color: Option<String>,
+    pub low_marker_color: Option<String>,
+    pub marker_high: Option<bool>,
+    pub marker_low: Option<bool>,
+    pub marker_first: Option<bool>,
+    pub marker_last: Option<bool>,
+    pub marker_negative: Option<bool>,
+    pub show_axis: Option<bool>,
+    pub right_to_left: Option<bool>,
+    /// One `{ source, target }` per sparkline.
+    pub sparklines: Vec<XlsxPlanSparkline>,
+}
+
+/// One sparkline: the range it draws and the cell it draws in.
+#[napi(object)]
+pub struct XlsxPlanSparkline {
+    pub source: String,
+    pub target: String,
+}
+
+/// One note or comment thread. No messages removes what sits on the cell.
+#[napi(object)]
+pub struct XlsxPlanComment {
+    pub cell: String,
+    pub author: Option<String>,
+    pub messages: Option<Vec<String>>,
+    pub threaded: Option<bool>,
+    pub done: Option<bool>,
+}
+
+/// The workbook's theme colours and fonts.
+#[napi(object)]
+pub struct XlsxPlanTheme {
+    pub name: Option<String>,
+    /// `{ slot, color }` pairs, the slot one of `dk1`, `lt1`, `dk2`, `lt2`,
+    /// `accent1` to `accent6`, `hlink`, `folHlink`.
+    pub colors: Option<Vec<XlsxPlanThemeColor>>,
+    pub major_font: Option<String>,
+    pub minor_font: Option<String>,
+}
+
+/// One theme colour slot.
+#[napi(object)]
+pub struct XlsxPlanThemeColor {
+    pub slot: String,
+    /// 8-digit ARGB or 6-digit RGB.
+    pub color: String,
+}
+
+#[napi(object)]
+pub struct XlsxPlanTableOp {
+    /// `add`, `setProperties`, `resize`, `addColumn`, `deleteColumn` or
+    /// `delete`.
+    pub operation: String,
+    pub name: String,
+    /// Required by `add` and `resize`.
+    pub reference: Option<String>,
+    pub has_headers: Option<bool>,
+    pub style: Option<String>,
+    /// Required by `add`: one entry per column of `reference`.
+    pub columns: Option<Vec<String>>,
+    pub new_name: Option<String>,
+    pub show_headers: Option<bool>,
+    pub show_totals: Option<bool>,
+    pub show_banded_columns: Option<bool>,
+    pub show_filter_button: Option<bool>,
+    /// Required by `addColumn` and `deleteColumn`.
+    pub column: Option<String>,
+    /// Zero-based position for `addColumn`.
+    pub index: Option<u32>,
+}
+
+#[napi(object)]
+pub struct XlsxPlanDefinedName {
+    pub name: String,
+    /// Absent deletes the name.
+    pub formula: Option<String>,
+    /// Zero-based sheet index for a sheet-scoped name.
+    pub local_sheet_id: Option<u32>,
+    pub comment: Option<String>,
+}
+
+#[napi(object)]
+pub struct XlsxPlanSheet {
+    /// The sheet's name after every sheet operation in this plan has run.
+    pub name: String,
+    pub cells: Vec<XlsxPlanCell>,
+    pub row_heights: Vec<XlsxPlanRowHeight>,
+    pub column_widths: Vec<XlsxPlanColumnWidth>,
+    pub merges: Vec<String>,
+    pub unmerges: Vec<String>,
+    /// Both counts zero unfreezes the sheet. Absent leaves the panes alone.
+    pub freeze: Option<XlsxPlanFreeze>,
+    pub properties: Option<XlsxPlanSheetProperties>,
+    pub validations: Option<Vec<XlsxPlanValidation>>,
+    pub conditional_formats: Option<Vec<XlsxPlanConditionalFormat>>,
+    /// Ranges whose conditional formatting is dropped first. One empty entry
+    /// drops every rule on the sheet.
+    pub clear_conditional_formats: Option<Vec<String>>,
+    pub tables: Option<Vec<XlsxPlanTableOp>>,
+    pub images: Option<Vec<XlsxPlanImage>>,
+    pub shapes: Option<Vec<XlsxPlanShape>>,
+    pub charts: Option<Vec<XlsxPlanChart>>,
+    /// Stating any group replaces every sparkline group on the sheet.
+    pub sparkline_groups: Option<Vec<XlsxPlanSparklineGroup>>,
+    pub clear_sparklines: Option<bool>,
+    pub comments: Option<Vec<XlsxPlanComment>>,
+    pub data_tables: Option<Vec<XlsxPlanDataTable>>,
+}
+
+#[napi(object)]
+pub struct XlsxPlanDataTable {
+    pub range: String,
+    pub row_input: Option<String>,
+    pub column_input: Option<String>,
+}
+
+#[napi(object)]
+pub struct XlsxPlan {
+    pub sheet_ops: Vec<XlsxPlanSheetOp>,
+    pub sheets: Vec<XlsxPlanSheet>,
+    pub full_calc_on_load: Option<bool>,
+    pub defined_names: Option<Vec<XlsxPlanDefinedName>>,
+    pub theme: Option<XlsxPlanTheme>,
+    pub active_sheet: Option<String>,
+}
+
+fn plan_border(edge: XlsxPlanBorderEdge) -> anydoc::spreadsheet_plan::XlsxBorderEdge {
+    anydoc::spreadsheet_plan::XlsxBorderEdge {
+        style: edge.style,
+        color: edge.color.unwrap_or_default(),
+    }
+}
+
+fn plan_format(format: XlsxPlanFormat) -> anydoc::spreadsheet_plan::XlsxFormat {
+    anydoc::spreadsheet_plan::XlsxFormat {
+        fill: format.fill,
+        font_name: format.font_name,
+        font_size: format.font_size,
+        bold: format.bold,
+        italic: format.italic,
+        underline: format.underline,
+        strike: format.strike,
+        font_color: format.font_color,
+        number_format: format.number_format,
+        horizontal_alignment: format.horizontal_alignment,
+        vertical_alignment: format.vertical_alignment,
+        wrap_text: format.wrap_text,
+        shrink_to_fit: format.shrink_to_fit,
+        text_rotation: format.text_rotation,
+        indent: format.indent,
+        border_top: format.border_top.map(plan_border),
+        border_right: format.border_right.map(plan_border),
+        border_bottom: format.border_bottom.map(plan_border),
+        border_left: format.border_left.map(plan_border),
+        border_diagonal: format.border_diagonal.map(plan_border),
+    }
+}
+
+fn plan_validation(rule: XlsxPlanValidation) -> anydoc::spreadsheet_plan::XlsxValidation {
+    anydoc::spreadsheet_plan::XlsxValidation {
+        sqref: rule.sqref,
+        kind: rule.kind,
+        operator: rule.operator.unwrap_or_default(),
+        formula1: rule.formula1.unwrap_or_default(),
+        formula2: rule.formula2.unwrap_or_default(),
+        allow_blank: rule.allow_blank.unwrap_or(false),
+        in_cell_dropdown: rule.in_cell_drop_down.unwrap_or(true),
+        prompt_title: rule.prompt_title.unwrap_or_default(),
+        prompt: rule.prompt.unwrap_or_default(),
+        error_style: rule.error_style.unwrap_or_default(),
+        error_title: rule.error_title.unwrap_or_default(),
+        error: rule.error.unwrap_or_default(),
+    }
+}
+
+fn plan_conditional_format(
+    rule: XlsxPlanConditionalFormat,
+) -> anydoc::spreadsheet_plan::XlsxConditionalFormat {
+    anydoc::spreadsheet_plan::XlsxConditionalFormat {
+        sqref: rule.sqref,
+        kind: rule.kind,
+        operator: rule.operator.unwrap_or_default(),
+        formulas: rule.formulas.unwrap_or_default(),
+        text: rule.text.unwrap_or_default(),
+        format: rule.format.map(plan_format),
+        colors: rule.colors.unwrap_or_default(),
+        cfvos: rule
+            .cfvos
+            .unwrap_or_default()
+            .into_iter()
+            .map(|one| anydoc::spreadsheet_plan::XlsxCfvo {
+                kind: one.kind,
+                value: one.value.unwrap_or_default(),
+            })
+            .collect(),
+        icon_set: rule.icon_set.unwrap_or_default(),
+        show_value: rule.show_value.unwrap_or(true),
+        reverse: rule.reverse.unwrap_or(false),
+        rank: rule.rank.unwrap_or(0),
+        percent: rule.percent.unwrap_or(false),
+        bottom: rule.bottom.unwrap_or(false),
+        above_average: rule.above_average.unwrap_or(true),
+        time_period: rule.time_period.unwrap_or_default(),
+        priority: rule.priority.unwrap_or(0),
+    }
+}
+
+fn plan_table(operation: XlsxPlanTableOp) -> Result<anydoc::spreadsheet_plan::XlsxTableOp> {
+    use anydoc::spreadsheet_plan::XlsxTableOp;
+    let needs = |value: Option<String>, what: &str| -> Result<String> {
+        value.ok_or_else(|| {
+            Error::from_reason(format!(
+                "{} needs {what} for table {}",
+                operation.operation, operation.name
+            ))
+        })
+    };
+    let reference = operation.reference.clone();
+    let column = operation.column.clone();
+    Ok(match operation.operation.as_str() {
+        "add" => XlsxTableOp::Add {
+            reference: needs(reference, "a range")?,
+            has_headers: operation.has_headers.unwrap_or(true),
+            style: operation.style.unwrap_or_default(),
+            columns: operation.columns.unwrap_or_default(),
+            name: operation.name,
+        },
+        "setProperties" => XlsxTableOp::SetProperties {
+            new_name: operation.new_name,
+            style: operation.style,
+            show_headers: operation.show_headers,
+            show_totals: operation.show_totals,
+            show_banded_columns: operation.show_banded_columns,
+            show_filter_button: operation.show_filter_button,
+            name: operation.name,
+        },
+        "resize" => {
+            XlsxTableOp::Resize { reference: needs(reference, "a range")?, name: operation.name }
+        }
+        "addColumn" => XlsxTableOp::AddColumn {
+            column: needs(column, "a column name")?,
+            index: operation.index,
+            name: operation.name,
+        },
+        "deleteColumn" => XlsxTableOp::DeleteColumn {
+            column: needs(column, "a column name")?,
+            name: operation.name,
+        },
+        "delete" => XlsxTableOp::Delete { name: operation.name },
+        other => {
+            return Err(Error::from_reason(format!("{other} is not a table operation")));
+        }
+    })
+}
+
+fn plan_write(cell: &XlsxPlanCell) -> Result<Option<anydoc::spreadsheet::XlsxCellEdit>> {
+    use anydoc::spreadsheet::{XlsxCellEdit, XlsxValue};
+    let Some(operation) = cell.operation.as_deref() else { return Ok(None) };
+    let edit = match operation {
+        "setString" => {
+            XlsxCellEdit::SetValue(XlsxValue::String(cell.text.clone().ok_or_else(|| {
+                Error::from_reason(format!("setString needs text at {}", cell.address))
+            })?))
+        }
+        "setNumber" => XlsxCellEdit::SetValue(XlsxValue::Number(cell.number.ok_or_else(|| {
+            Error::from_reason(format!("setNumber needs a number at {}", cell.address))
+        })?)),
+        "setBoolean" => {
+            XlsxCellEdit::SetValue(XlsxValue::Boolean(cell.boolean.ok_or_else(|| {
+                Error::from_reason(format!("setBoolean needs a boolean at {}", cell.address))
+            })?))
+        }
+        "setFormula" => XlsxCellEdit::SetFormula(cell.text.clone().ok_or_else(|| {
+            Error::from_reason(format!("setFormula needs formula text at {}", cell.address))
+        })?),
+        "clear" => XlsxCellEdit::Clear,
+        other => {
+            return Err(Error::from_reason(format!(
+                "{other} is not a spreadsheet cell operation at {}",
+                cell.address
+            )));
+        }
+    };
+    Ok(Some(edit))
+}
+
+/// Apply one ordered spreadsheet plan in a single archive pass.
+#[napi]
+pub fn xlsx_apply_plan(bytes: Uint8Array, plan: XlsxPlan) -> Result<WriteResult> {
+    use anydoc::spreadsheet_drawing as draw;
+    use anydoc::spreadsheet_plan as core;
+    let sheet_ops = plan
+        .sheet_ops
+        .into_iter()
+        .map(|operation| match operation.operation.as_str() {
+            "add" => Ok(core::XlsxSheetOp::Add { name: operation.name }),
+            "rename" => Ok(core::XlsxSheetOp::Rename {
+                new_name: operation.new_name.ok_or_else(|| {
+                    Error::from_reason(format!("rename needs a new name for {}", operation.name))
+                })?,
+                name: operation.name,
+            }),
+            "move" => Ok(core::XlsxSheetOp::Move {
+                index: operation.index.ok_or_else(|| {
+                    Error::from_reason(format!("move needs an index for {}", operation.name))
+                })?,
+                name: operation.name,
+            }),
+            "delete" => Ok(core::XlsxSheetOp::Delete { name: operation.name }),
+            other => Err(Error::from_reason(format!("{other} is not a sheet operation"))),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sheets = plan
+        .sheets
+        .into_iter()
+        .map(|sheet| {
+            let cells = sheet
+                .cells
+                .into_iter()
+                .map(|cell| {
+                    Ok(core::XlsxPlanCell {
+                        write: plan_write(&cell)?,
+                        address: cell.address,
+                        format: cell.format.map(plan_format),
+                        clear_format: cell.clear_format.unwrap_or(false),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(core::XlsxSheetPlan {
+                name: sheet.name,
+                cells,
+                row_heights: sheet
+                    .row_heights
+                    .into_iter()
+                    .map(|item| (item.row, item.height))
+                    .collect(),
+                column_widths: sheet
+                    .column_widths
+                    .into_iter()
+                    .map(|item| (item.column, item.width))
+                    .collect(),
+                merges: sheet.merges,
+                unmerges: sheet.unmerges,
+                freeze: sheet
+                    .freeze
+                    .map(|freeze| core::XlsxFreeze { rows: freeze.rows, columns: freeze.columns }),
+                properties: sheet.properties.map(|properties| core::XlsxSheetProperties {
+                    visible: properties.visible,
+                    tab_color: properties.tab_color,
+                    show_grid_lines: properties.show_grid_lines,
+                    default_row_height: properties.default_row_height,
+                    default_column_width: properties.default_column_width,
+                }),
+                validations: sheet
+                    .validations
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(plan_validation)
+                    .collect(),
+                conditional_formats: sheet
+                    .conditional_formats
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(plan_conditional_format)
+                    .collect(),
+                clear_conditional_formats: sheet.clear_conditional_formats.unwrap_or_default(),
+                tables: sheet
+                    .tables
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(plan_table)
+                    .collect::<Result<Vec<_>>>()?,
+                images: sheet
+                    .images
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|image| draw::XlsxDrawingImage {
+                        name: image.name,
+                        anchor: plan_anchor(image.anchor),
+                        alt: image.alt.unwrap_or_default(),
+                        bytes: image.bytes.map(|value| value.to_vec()).unwrap_or_default(),
+                        extension: image.extension.unwrap_or_default(),
+                    })
+                    .collect(),
+                shapes: sheet
+                    .shapes
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|shape| draw::XlsxDrawingShape {
+                        name: shape.name,
+                        anchor: plan_anchor(shape.anchor),
+                        geometry: shape.geometry.unwrap_or_default(),
+                        fill: shape.fill.unwrap_or_default(),
+                        line_color: shape.line_color.unwrap_or_default(),
+                        line_width: shape.line_width.unwrap_or(0),
+                        text: shape.text.unwrap_or_default(),
+                        remove: shape.remove.unwrap_or(false),
+                    })
+                    .collect(),
+                charts: sheet
+                    .charts
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|chart| draw::XlsxChart {
+                        name: chart.name,
+                        anchor: plan_anchor(chart.anchor),
+                        kind: chart.kind.unwrap_or_default(),
+                        title: chart.title.unwrap_or_default(),
+                        series: chart
+                            .series
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|series| draw::XlsxChartSeries {
+                                name: series.name.unwrap_or_default(),
+                                name_is_reference: series.name_is_reference.unwrap_or(false),
+                                categories: series.categories.unwrap_or_default(),
+                                values: series.values.unwrap_or_default(),
+                                color: series.color.unwrap_or_default(),
+                            })
+                            .collect(),
+                        legend: chart.legend.unwrap_or_default(),
+                        x_axis_title: chart.x_axis_title.unwrap_or_default(),
+                        y_axis_title: chart.y_axis_title.unwrap_or_default(),
+                        data_labels: chart.data_labels.unwrap_or(false),
+                        title_typeface: chart.title_typeface.unwrap_or_default(),
+                        title_font_size: chart.title_font_size.unwrap_or_default(),
+                        x_axis_number_format: chart.x_axis_number_format.unwrap_or_default(),
+                        y_axis_number_format: chart.y_axis_number_format.unwrap_or_default(),
+                        x_axis_typeface: chart.x_axis_typeface.unwrap_or_default(),
+                        y_axis_typeface: chart.y_axis_typeface.unwrap_or_default(),
+                        x_axis_font_size: chart.x_axis_font_size.unwrap_or_default(),
+                        y_axis_font_size: chart.y_axis_font_size.unwrap_or_default(),
+                        remove: chart.remove.unwrap_or(false),
+                    })
+                    .collect(),
+                sparkline_groups: sheet
+                    .sparkline_groups
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|group| draw::XlsxSparklineGroup {
+                        kind: group.kind,
+                        color: group.color.unwrap_or_default(),
+                        show_markers: group.show_markers.unwrap_or(false),
+                        line_weight: group.line_weight.unwrap_or_default(),
+                        display_hidden: group.display_hidden.unwrap_or(false),
+                        negative_color: group.negative_color.unwrap_or_default(),
+                        axis_color: group.axis_color.unwrap_or_default(),
+                        markers_color: group.markers_color.unwrap_or_default(),
+                        first_marker_color: group.first_marker_color.unwrap_or_default(),
+                        last_marker_color: group.last_marker_color.unwrap_or_default(),
+                        high_marker_color: group.high_marker_color.unwrap_or_default(),
+                        low_marker_color: group.low_marker_color.unwrap_or_default(),
+                        marker_high: group.marker_high.unwrap_or(false),
+                        marker_low: group.marker_low.unwrap_or(false),
+                        marker_first: group.marker_first.unwrap_or(false),
+                        marker_last: group.marker_last.unwrap_or(false),
+                        marker_negative: group.marker_negative.unwrap_or(false),
+                        show_axis: group.show_axis.unwrap_or(false),
+                        right_to_left: group.right_to_left.unwrap_or(false),
+                        sparklines: group
+                            .sparklines
+                            .into_iter()
+                            .map(|one| (one.source, one.target))
+                            .collect(),
+                    })
+                    .collect(),
+                clear_sparklines: sheet.clear_sparklines.unwrap_or(false),
+                comments: sheet
+                    .comments
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|comment| draw::XlsxComment {
+                        cell: comment.cell,
+                        author: comment.author.unwrap_or_default(),
+                        messages: comment.messages.unwrap_or_default(),
+                        threaded: comment.threaded.unwrap_or(false),
+                        done: comment.done.unwrap_or(false),
+                    })
+                    .collect(),
+                data_tables: sheet
+                    .data_tables
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|table| core::XlsxDataTable {
+                        range: table.range,
+                        row_input: table.row_input.unwrap_or_default(),
+                        column_input: table.column_input.unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    core::xlsx_apply_plan(
+        &bytes,
+        &core::XlsxPlan {
+            sheet_ops,
+            sheets,
+            defined_names: plan
+                .defined_names
+                .unwrap_or_default()
+                .into_iter()
+                .map(|one| core::XlsxDefinedNameOp {
+                    name: one.name,
+                    formula: one.formula,
+                    local_sheet_id: one.local_sheet_id,
+                    comment: one.comment.unwrap_or_default(),
+                })
+                .collect(),
+            full_calc_on_load: plan.full_calc_on_load.unwrap_or(false),
+            active_sheet: plan.active_sheet,
+            theme: plan.theme.map(|theme| draw::XlsxTheme {
+                name: theme.name.unwrap_or_default(),
+                colors: theme
+                    .colors
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|one| (one.slot, one.color))
+                    .collect(),
+                major_font: theme.major_font.unwrap_or_default(),
+                minor_font: theme.minor_font.unwrap_or_default(),
+            }),
+        },
+    )
+    .map(written)
+    .map_err(native_error)
+}
+
+/// One anchor as the drawing writer takes it.
+fn plan_anchor(anchor: XlsxPlanAnchor) -> anydoc::spreadsheet_drawing::XlsxAnchor {
+    anydoc::spreadsheet_drawing::XlsxAnchor {
+        from_row: anchor.from_row,
+        from_column: anchor.from_column,
+        from_row_offset: anchor.from_row_offset.unwrap_or(0),
+        from_column_offset: anchor.from_column_offset.unwrap_or(0),
+        to_row: anchor.to_row.unwrap_or(0),
+        to_column: anchor.to_column.unwrap_or(0),
+        to_row_offset: anchor.to_row_offset.unwrap_or(0),
+        to_column_offset: anchor.to_column_offset.unwrap_or(0),
+        one_cell: anchor.one_cell.unwrap_or(false),
+        extent_cx: anchor.extent_cx.unwrap_or(0),
+        extent_cy: anchor.extent_cy.unwrap_or(0),
+    }
 }

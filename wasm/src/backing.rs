@@ -487,7 +487,7 @@ fn metadata(value: model::SourceMetadata) -> SourceMetadata {
             out.formula = Some(formula);
             out.local_sheet_id = local_sheet_id;
         }
-        M::SpreadsheetTable { name, display_name, reference } => {
+        M::SpreadsheetTable { name, display_name, reference, .. } => {
             out.kind = "spreadsheetTable".into();
             out.name = Some(name);
             out.display_name = Some(display_name);

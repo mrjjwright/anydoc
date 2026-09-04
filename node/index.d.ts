@@ -670,6 +670,23 @@ export interface SourceMetadata {
   visibility?: string
   protected?: boolean
   dataValidationCount?: number
+  dataValidations?: Array<string>
+  conditionalFormats?: Array<string>
+  /** Plain notes, one entry each, as `cell|author|text`. */
+  notes?: Array<string>
+  /** Comment threads, one entry each, as `cell|author|done|text`. */
+  comments?: Array<string>
+  /** Pictures, shapes and charts, one entry each, as `kind|name`. */
+  drawings?: Array<string>
+  /** Sparkline groups, one entry each, as `type|source|cell`. */
+  sparklines?: Array<string>
+  merges?: Array<string>
+  frozenRows?: number
+  frozenColumns?: number
+  tabColor?: string
+  showGridLines?: boolean
+  defaultRowHeight?: number
+  defaultColumnWidth?: number
   address?: string
   rawValue?: string
   displayedValue?: string
@@ -688,6 +705,13 @@ export interface SourceMetadata {
   localSheetId?: number
   displayName?: string
   reference?: string
+  sheetName?: string
+  tableStyle?: string
+  showHeaders?: boolean
+  showTotals?: boolean
+  showBandedColumns?: boolean
+  showFilterButton?: boolean
+  tableColumns?: Array<string>
   subject?: string
   relationshipType?: string
   shapeKind?: string
@@ -716,11 +740,17 @@ export interface SpreadsheetCellStyle {
   fontSize?: number
   bold: boolean
   italic: boolean
+  fontColor: string
+  underline: string
+  strike: boolean
   fill: string
   border: string
   horizontalAlignment: string
   verticalAlignment: string
   wrapText: boolean
+  shrinkToFit: boolean
+  textRotation: number
+  indent: number
   locked?: boolean
   hidden?: boolean
 }
@@ -797,6 +827,9 @@ export interface WriteResult {
 
 export declare function xlsxAddSheet(bytes: Uint8Array, workbook: SourceLocator, name: string): WriteResult
 
+/** Apply one ordered spreadsheet plan in a single archive pass. */
+export declare function xlsxApplyPlan(bytes: Uint8Array, plan: XlsxPlan): WriteResult
+
 export interface XlsxBatchCellEdit {
   sheet: SourceLocator
   address: string
@@ -869,12 +902,21 @@ export declare function xlsxComparePackages(source: Uint8Array, output: Uint8Arr
 
 export declare function xlsxEnsureTableRows(bytes: Uint8Array, sheet: SourceLocator, table: SourceLocator, templateRow: number, rowCount: number): WriteResult
 
+/** One formula cell found by package inspection. */
+export interface XlsxFormulaInspection {
+  sheet: string
+  address: string
+  formula: string
+}
+
 export interface XlsxImagePlacement {
   rowIndex: number
   columnIndex: number
   bytes: Uint8Array
   extension: string
 }
+
+export declare function xlsxInspectFormulas(bytes: Uint8Array, sheetName?: string | undefined | null, range?: string | undefined | null, maxResults?: number | undefined | null): Array<XlsxFormulaInspection>
 
 export declare function xlsxInspectWorkbookConstraints(bytes: Uint8Array): XlsxWorkbookConstraints
 
@@ -896,6 +938,349 @@ export interface XlsxPackageEvidence {
   vmlDrawings: Array<string>
   controlProperties: Array<string>
   tableRefs: Array<string>
+}
+
+export interface XlsxPlan {
+  sheetOps: Array<XlsxPlanSheetOp>
+  sheets: Array<XlsxPlanSheet>
+  fullCalcOnLoad?: boolean
+  definedNames?: Array<XlsxPlanDefinedName>
+  theme?: XlsxPlanTheme
+  activeSheet?: string
+}
+
+/** Where a drawing sits, in zero-based cells with EMU offsets inside them. */
+export interface XlsxPlanAnchor {
+  fromRow: number
+  fromColumn: number
+  fromRowOffset?: number
+  fromColumnOffset?: number
+  toRow?: number
+  toColumn?: number
+  toRowOffset?: number
+  toColumnOffset?: number
+  oneCell?: boolean
+  extentCx?: number
+  extentCy?: number
+}
+
+export interface XlsxPlanBorderEdge {
+  /** OOXML border style name, or `none` to remove the edge. */
+  style: string
+  /** 8-digit ARGB. */
+  color?: string
+}
+
+export interface XlsxPlanCell {
+  address: string
+  /**
+   * `setString`, `setNumber`, `setBoolean`, `setFormula` or `clear`. Absent
+   * when the plan only restyles the cell.
+   */
+  operation?: string
+  text?: string
+  number?: number
+  boolean?: boolean
+  format?: XlsxPlanFormat
+  clearFormat?: boolean
+}
+
+/** One threshold in a colour scale, data bar or icon set. */
+export interface XlsxPlanCfvo {
+  /** `min`, `max`, `num`, `percent`, `percentile` or `formula`. */
+  kind: string
+  value?: string
+}
+
+/** One chart. `remove` takes off the chart the name points at. */
+export interface XlsxPlanChart {
+  name: string
+  anchor: XlsxPlanAnchor
+  /** `bar`, `line`, `pie` or `scatter`. */
+  kind?: string
+  title?: string
+  series?: Array<XlsxPlanChartSeries>
+  /** `l`, `t`, `r`, `b` or `tr`. Absent draws no legend. */
+  legend?: string
+  xAxisTitle?: string
+  yAxisTitle?: string
+  dataLabels?: boolean
+  titleTypeface?: string
+  titleFontSize?: string
+  xAxisNumberFormat?: string
+  yAxisNumberFormat?: string
+  xAxisTypeface?: string
+  yAxisTypeface?: string
+  xAxisFontSize?: string
+  yAxisFontSize?: string
+  remove?: boolean
+}
+
+/** One chart series, as references into the workbook. */
+export interface XlsxPlanChartSeries {
+  name?: string
+  nameIsReference?: boolean
+  /** Categories, or the x values of a scatter. */
+  categories?: string
+  values?: string
+  /** 8-digit ARGB. */
+  color?: string
+}
+
+export interface XlsxPlanColumnWidth {
+  column: number
+  width: number
+}
+
+/** One note or comment thread. No messages removes what sits on the cell. */
+export interface XlsxPlanComment {
+  cell: string
+  author?: string
+  messages?: Array<string>
+  threaded?: boolean
+  done?: boolean
+}
+
+export interface XlsxPlanConditionalFormat {
+  sqref: string
+  /** The OOXML `cfRule` type. */
+  kind: string
+  operator?: string
+  formulas?: Array<string>
+  text?: string
+  format?: XlsxPlanFormat
+  /** 8-digit ARGB colours. */
+  colors?: Array<string>
+  cfvos?: Array<XlsxPlanCfvo>
+  iconSet?: string
+  showValue?: boolean
+  reverse?: boolean
+  rank?: number
+  percent?: boolean
+  bottom?: boolean
+  aboveAverage?: boolean
+  timePeriod?: string
+  priority?: number
+}
+
+export interface XlsxPlanDataTable {
+  range: string
+  rowInput?: string
+  columnInput?: string
+}
+
+export interface XlsxPlanDefinedName {
+  name: string
+  /** Absent deletes the name. */
+  formula?: string
+  /** Zero-based sheet index for a sheet-scoped name. */
+  localSheetId?: number
+  comment?: string
+}
+
+export interface XlsxPlanFormat {
+  /** 8-digit ARGB solid fill, or `none` to clear it. */
+  fill?: string
+  fontName?: string
+  fontSize?: number
+  bold?: boolean
+  italic?: boolean
+  /** `none`, `single` or `double`. */
+  underline?: string
+  strike?: boolean
+  /** 8-digit ARGB. */
+  fontColor?: string
+  numberFormat?: string
+  horizontalAlignment?: string
+  verticalAlignment?: string
+  wrapText?: boolean
+  shrinkToFit?: boolean
+  textRotation?: number
+  indent?: number
+  borderTop?: XlsxPlanBorderEdge
+  borderRight?: XlsxPlanBorderEdge
+  borderBottom?: XlsxPlanBorderEdge
+  borderLeft?: XlsxPlanBorderEdge
+  borderDiagonal?: XlsxPlanBorderEdge
+}
+
+export interface XlsxPlanFreeze {
+  rows: number
+  columns: number
+}
+
+/** One picture. Absent bytes remove the picture the name points at. */
+export interface XlsxPlanImage {
+  name: string
+  anchor: XlsxPlanAnchor
+  alt?: string
+  bytes?: Uint8Array
+  /** `png`, `jpeg` or `jpg`. */
+  extension?: string
+}
+
+export interface XlsxPlanRowHeight {
+  row: number
+  height: number
+}
+
+/** One drawn shape. `remove` takes off the shape the name points at. */
+export interface XlsxPlanShape {
+  name: string
+  anchor: XlsxPlanAnchor
+  /** A DrawingML preset geometry, such as `rect` or `ellipse`. */
+  geometry?: string
+  /** 8-digit ARGB. */
+  fill?: string
+  /** 8-digit ARGB. */
+  lineColor?: string
+  /** Outline width in EMU. */
+  lineWidth?: number
+  text?: string
+  remove?: boolean
+}
+
+export interface XlsxPlanSheet {
+  /** The sheet's name after every sheet operation in this plan has run. */
+  name: string
+  cells: Array<XlsxPlanCell>
+  rowHeights: Array<XlsxPlanRowHeight>
+  columnWidths: Array<XlsxPlanColumnWidth>
+  merges: Array<string>
+  unmerges: Array<string>
+  /** Both counts zero unfreezes the sheet. Absent leaves the panes alone. */
+  freeze?: XlsxPlanFreeze
+  properties?: XlsxPlanSheetProperties
+  validations?: Array<XlsxPlanValidation>
+  conditionalFormats?: Array<XlsxPlanConditionalFormat>
+  /**
+   * Ranges whose conditional formatting is dropped first. One empty entry
+   * drops every rule on the sheet.
+   */
+  clearConditionalFormats?: Array<string>
+  tables?: Array<XlsxPlanTableOp>
+  images?: Array<XlsxPlanImage>
+  shapes?: Array<XlsxPlanShape>
+  charts?: Array<XlsxPlanChart>
+  /** Stating any group replaces every sparkline group on the sheet. */
+  sparklineGroups?: Array<XlsxPlanSparklineGroup>
+  clearSparklines?: boolean
+  comments?: Array<XlsxPlanComment>
+  dataTables?: Array<XlsxPlanDataTable>
+}
+
+/** One structural change to the workbook's sheet list. */
+export interface XlsxPlanSheetOp {
+  /** `add`, `rename`, `move` or `delete`. */
+  operation: string
+  name: string
+  /** Required by `rename`. */
+  newName?: string
+  /** Required by `move`: the zero-based destination. */
+  index?: number
+}
+
+export interface XlsxPlanSheetProperties {
+  visible?: boolean
+  /** 8-digit ARGB. */
+  tabColor?: string
+  showGridLines?: boolean
+  defaultRowHeight?: number
+  defaultColumnWidth?: number
+}
+
+/** One sparkline: the range it draws and the cell it draws in. */
+export interface XlsxPlanSparkline {
+  source: string
+  target: string
+}
+
+/** One group of sparklines. */
+export interface XlsxPlanSparklineGroup {
+  /** `line`, `column` or `stacked`. */
+  kind: string
+  /** 8-digit ARGB. */
+  color?: string
+  showMarkers?: boolean
+  lineWeight?: string
+  displayHidden?: boolean
+  negativeColor?: string
+  axisColor?: string
+  markersColor?: string
+  firstMarkerColor?: string
+  lastMarkerColor?: string
+  highMarkerColor?: string
+  lowMarkerColor?: string
+  markerHigh?: boolean
+  markerLow?: boolean
+  markerFirst?: boolean
+  markerLast?: boolean
+  markerNegative?: boolean
+  showAxis?: boolean
+  rightToLeft?: boolean
+  /** One `{ source, target }` per sparkline. */
+  sparklines: Array<XlsxPlanSparkline>
+}
+
+export interface XlsxPlanTableOp {
+  /**
+   * `add`, `setProperties`, `resize`, `addColumn`, `deleteColumn` or
+   * `delete`.
+   */
+  operation: string
+  name: string
+  /** Required by `add` and `resize`. */
+  reference?: string
+  hasHeaders?: boolean
+  style?: string
+  /** Required by `add`: one entry per column of `reference`. */
+  columns?: Array<string>
+  newName?: string
+  showHeaders?: boolean
+  showTotals?: boolean
+  showBandedColumns?: boolean
+  showFilterButton?: boolean
+  /** Required by `addColumn` and `deleteColumn`. */
+  column?: string
+  /** Zero-based position for `addColumn`. */
+  index?: number
+}
+
+/** The workbook's theme colours and fonts. */
+export interface XlsxPlanTheme {
+  name?: string
+  /**
+   * `{ slot, color }` pairs, the slot one of `dk1`, `lt1`, `dk2`, `lt2`,
+   * `accent1` to `accent6`, `hlink`, `folHlink`.
+   */
+  colors?: Array<XlsxPlanThemeColor>
+  majorFont?: string
+  minorFont?: string
+}
+
+/** One theme colour slot. */
+export interface XlsxPlanThemeColor {
+  slot: string
+  /** 8-digit ARGB or 6-digit RGB. */
+  color: string
+}
+
+/** One validation rule. An empty `kind` removes whatever sits at `sqref`. */
+export interface XlsxPlanValidation {
+  sqref: string
+  /** `whole`, `decimal`, `list`, `date`, `time`, `textLength` or `custom`. */
+  kind: string
+  operator?: string
+  formula1?: string
+  formula2?: string
+  allowBlank?: boolean
+  inCellDropDown?: boolean
+  promptTitle?: string
+  prompt?: string
+  /** `stop`, `warning` or `information`. */
+  errorStyle?: string
+  errorTitle?: string
+  error?: string
 }
 
 export declare function xlsxRenameSheet(bytes: Uint8Array, sheet: SourceLocator, newName: string): WriteResult

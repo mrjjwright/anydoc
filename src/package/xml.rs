@@ -320,6 +320,53 @@ impl<'a> StreamElement<'a, '_> {
         }
         unqualified
     }
+
+    /// Raw unqualified attribute bytes for ASCII hot paths.
+    pub fn attr_unqualified_bytes(&self, local: &[u8]) -> Option<std::borrow::Cow<'a, [u8]>> {
+        self.start
+            .attributes()
+            .flatten()
+            .find(|attr| attr.key.as_ref() == local)
+            .map(|attr| attr.value)
+    }
+}
+
+/// One text or CDATA run of a streamed part, decoded only if asked.
+///
+/// A worksheet's text runs are its cell values, so decoding every one of them
+/// to hand it to a caller that wants two would cost the whole grid. The reader
+/// holds the raw bytes and pays for the string when [`text`](Self::text) is
+/// called.
+pub struct StreamText<'a, 'r> {
+    raw: StreamTextRaw<'a>,
+    reader: &'r NsReader<&'a [u8]>,
+}
+
+#[derive(Clone, Copy)]
+enum StreamTextRaw<'a> {
+    Text(&'a [u8]),
+    CData(&'a [u8]),
+    GeneralRef(&'a [u8]),
+}
+
+impl StreamText<'_, '_> {
+    /// The run's decoded text.
+    pub fn text(&self) -> String {
+        let decode = |raw| {
+            self.reader
+                .decoder()
+                .decode(raw)
+                .map(|value| value.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned())
+        };
+        match self.raw {
+            StreamTextRaw::Text(raw) | StreamTextRaw::CData(raw) => decode(raw),
+            StreamTextRaw::GeneralRef(raw) => {
+                let name = decode(raw);
+                resolve_entity(&name).unwrap_or_else(|| format!("&{name};"))
+            }
+        }
+    }
 }
 
 /// Visit every element of an XML part in document order without building a
@@ -375,6 +422,111 @@ pub fn for_each_element(
                 _ => None,
             };
             visit(&StreamElement { ns, local: local.into_inner(), start, reader: &reader })?;
+        }
+    }
+    Ok(())
+}
+
+/// One thing a streamed part hands its visitor.
+pub enum StreamNode<'e, 'a, 'r> {
+    /// An element start, empty element included.
+    Element(&'e StreamElement<'a, 'r>),
+    /// A text run between elements.
+    Text(&'e StreamText<'a, 'r>),
+    /// An element end. Its local name lets stateful visitors close text fields.
+    End(&'e [u8]),
+}
+
+/// [`for_each_element`], and the text runs between the elements.
+///
+/// One visitor, not two, because the visitor owns the state that says which
+/// element the text belongs to and two closures cannot share it. The text is
+/// handed over undecoded so a caller that only wants the odd `<formula1>` pays
+/// for that one.
+pub fn for_each_element_and_text(
+    bytes: &[u8],
+    visit: impl FnMut(StreamNode<'_, '_, '_>) -> Result<(), ConvertError>,
+) -> Result<(), ConvertError> {
+    for_each_element_and_text_with_ends(bytes, &[], visit)
+}
+
+/// [`for_each_element_and_text`], plus end events for the named elements.
+pub fn for_each_element_and_text_with_ends(
+    bytes: &[u8],
+    end_names: &[&[u8]],
+    mut visit: impl FnMut(StreamNode<'_, '_, '_>) -> Result<(), ConvertError>,
+) -> Result<(), ConvertError> {
+    let utf8 = to_utf8(bytes);
+    let mut reader = NsReader::from_reader(utf8.as_ref());
+    reader.config_mut().check_end_names = false;
+    let mut nodes: usize = 0;
+    let mut depth: usize = 0;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ConvertError::malformed(format!("unparseable xml: {e}")))?;
+        let start = match &event {
+            Event::Start(start) => {
+                if depth >= limits::MAX_XML_DEPTH {
+                    return Err(ConvertError::ResourceLimit {
+                        limit: "max_xml_depth",
+                        detail: format!("element nesting exceeds {}", limits::MAX_XML_DEPTH),
+                    });
+                }
+                depth += 1;
+                bump_nodes(&mut nodes)?;
+                Some((start, false))
+            }
+            Event::Empty(start) => {
+                bump_nodes(&mut nodes)?;
+                Some((start, true))
+            }
+            Event::End(end) => {
+                let local = end.local_name();
+                if end_names.contains(&local.as_ref()) {
+                    visit(StreamNode::End(local.as_ref()))?;
+                }
+                depth = depth.saturating_sub(1);
+                None
+            }
+            Event::Text(text) => {
+                bump_nodes(&mut nodes)?;
+                visit(StreamNode::Text(&StreamText {
+                    raw: StreamTextRaw::Text(text.as_ref()),
+                    reader: &reader,
+                }))?;
+                None
+            }
+            Event::CData(text) => {
+                bump_nodes(&mut nodes)?;
+                visit(StreamNode::Text(&StreamText {
+                    raw: StreamTextRaw::CData(text.as_ref()),
+                    reader: &reader,
+                }))?;
+                None
+            }
+            Event::GeneralRef(reference) => {
+                bump_nodes(&mut nodes)?;
+                visit(StreamNode::Text(&StreamText {
+                    raw: StreamTextRaw::GeneralRef(reference.as_ref()),
+                    reader: &reader,
+                }))?;
+                None
+            }
+            Event::Eof => break,
+            _ => None,
+        };
+        if let Some((start, empty)) = start {
+            let (res, local) = reader.resolver().resolve_element(start.name());
+            let local = local.into_inner();
+            let ns = match res {
+                ResolveResult::Bound(namespace) => Some(namespace.into_inner()),
+                _ => None,
+            };
+            visit(StreamNode::Element(&StreamElement { ns, local, start, reader: &reader }))?;
+            if empty && end_names.contains(&local) {
+                visit(StreamNode::End(local))?;
+            }
         }
     }
     Ok(())
@@ -754,5 +906,73 @@ mod tests {
         let root = parse_xml(&xml).unwrap();
         assert_eq!(root.text(), "leaf");
         assert_eq!(root.descendants("", "never").count(), 0);
+    }
+
+    #[test]
+    fn streamed_text_includes_cdata_and_entity_references() {
+        let xml = b"<root>plain<![CDATA[<raw>&text]]>&amp;&#65;&#x42;&nbsp;&unknown;</root>";
+        let mut runs = Vec::new();
+
+        for_each_element_and_text(xml, |node| {
+            if let StreamNode::Text(text) = node {
+                runs.push(text.text());
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(runs.concat(), "plain<raw>&text&AB\u{a0}&unknown;");
+    }
+
+    #[test]
+    fn element_only_stream_does_not_decode_text_runs() {
+        let mut elements = Vec::new();
+
+        for_each_element(b"<root>value<![CDATA[raw]]>&amp;</root>", |element| {
+            elements.push(String::from_utf8_lossy(element.local).into_owned());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(elements, ["root"]);
+    }
+
+    #[test]
+    fn empty_streamed_elements_emit_their_boundary() {
+        let mut events = Vec::new();
+
+        for_each_element_and_text_with_ends(
+            b"<root><formula1/> gap</root>",
+            &[b"root", b"formula1"],
+            |node| {
+                match node {
+                    StreamNode::Element(element) => {
+                        events.push(format!("start:{}", String::from_utf8_lossy(element.local)));
+                    }
+                    StreamNode::Text(text) => events.push(format!("text:{}", text.text())),
+                    StreamNode::End(local) => {
+                        events.push(format!("end:{}", String::from_utf8_lossy(local)));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            events,
+            ["start:root", "start:formula1", "end:formula1", "text: gap", "end:root"]
+        );
+    }
+
+    #[test]
+    fn streamed_attributes_offer_raw_ascii_and_normalized_entity_values() {
+        for_each_element(b"<c r=\"A&#49;\" s=\"&#48;\"/>", |element| {
+            assert_eq!(element.attr_unqualified_bytes(b"r").as_deref(), Some(b"A&#49;".as_slice()));
+            assert_eq!(element.attr("", "r").as_deref(), Some("A1"));
+            assert_eq!(element.attr("", "s").as_deref(), Some("0"));
+            Ok(())
+        })
+        .unwrap();
     }
 }

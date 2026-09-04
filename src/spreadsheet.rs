@@ -17,6 +17,15 @@ pub enum XlsxCellEdit {
     SetFormula(String),
     /// Clear value and formula while retaining cell style and address.
     Clear,
+    /// What-if data table formula on the top-left cell of `range`.
+    SetDataTable {
+        /// Result range, A1.
+        range: String,
+        /// Row-input cell, A1. Empty when the table is column-only.
+        row_input: String,
+        /// Column-input cell, A1. Empty when the table is row-only.
+        column_input: String,
+    },
 }
 
 /// Scalar values accepted by [`XlsxCellEdit::SetValue`].
@@ -180,7 +189,7 @@ struct PreparedBatchCellEdit {
 }
 
 /// Style index a newly created cell inherits from its worksheet column.
-fn column_style(columns: &[(u32, u32, String)], column: u32) -> Option<&str> {
+pub(crate) fn column_style(columns: &[(u32, u32, String)], column: u32) -> Option<&str> {
     columns
         .iter()
         .find(|(min, max, _)| *min <= column && column <= *max)
@@ -436,7 +445,7 @@ fn write_prepared_cells_before(
     Ok(())
 }
 
-fn skip_element(reader: &mut Reader<&[u8]>) -> Result<(), ConvertError> {
+pub(crate) fn skip_element(reader: &mut Reader<&[u8]>) -> Result<(), ConvertError> {
     let mut depth = 1usize;
     while depth > 0 {
         match reader.read_event().map_err(xml_error)? {
@@ -459,16 +468,16 @@ fn cell_position(start: &BytesStart<'_>) -> Option<(u32, u32)> {
 }
 
 /// Attribute value borrowed from the element, so hot-path lookups do not allocate.
-fn attribute_value<'a>(start: &'a BytesStart<'a>, name: &[u8]) -> Option<Cow<'a, [u8]>> {
+pub(crate) fn attribute_value<'a>(start: &'a BytesStart<'a>, name: &[u8]) -> Option<Cow<'a, [u8]>> {
     start.attributes().flatten().find(|attr| attr.key.as_ref() == name).map(|attr| attr.value)
 }
 
-fn numeric_attribute(start: &BytesStart<'_>, name: &[u8]) -> Option<u32> {
+pub(crate) fn numeric_attribute(start: &BytesStart<'_>, name: &[u8]) -> Option<u32> {
     let value = attribute_value(start, name)?;
     std::str::from_utf8(&value).ok()?.parse().ok()
 }
 
-fn record_column_style(start: &BytesStart<'_>, columns: &mut Vec<(u32, u32, String)>) {
+pub(crate) fn record_column_style(start: &BytesStart<'_>, columns: &mut Vec<(u32, u32, String)>) {
     let Some(style) = attribute(start, b"style").and_then(|value| String::from_utf8(value).ok())
     else {
         return;
@@ -560,12 +569,21 @@ fn archive_selected_parts(
 ///
 /// Untouched entries are raw-copied, so their stored bytes are never inflated and
 /// re-deflated. Replacements are looked up by name in a map, never by rescanning a list.
-fn commit_archive_raw(
+pub(crate) fn commit_archive_raw(
     bytes: &[u8],
     replacements: &BTreeMap<&str, &[u8]>,
     additions: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, ConvertError> {
     let mut input = zip::ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
+    commit_open_archive_raw(&mut input, replacements, additions)
+}
+
+/// Commit an archive that the caller already opened to read its changed parts.
+pub(crate) fn commit_open_archive_raw(
+    input: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    replacements: &BTreeMap<&str, &[u8]>,
+    additions: &[(&str, &[u8])],
+) -> Result<Vec<u8>, ConvertError> {
     let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for index in 0..input.len() {
         let file = input.by_index_raw(index).map_err(zip_error)?;
@@ -943,7 +961,11 @@ pub fn xlsx_add_sheet(
     Ok((output, ledger))
 }
 
-fn insert_before(text: &str, marker: &str, addition: &str) -> Result<String, ConvertError> {
+pub(crate) fn insert_before(
+    text: &str,
+    marker: &str,
+    addition: &str,
+) -> Result<String, ConvertError> {
     let index = text
         .find(marker)
         .ok_or_else(|| ConvertError::malformed(format!("missing XML marker {marker}")))?;
@@ -999,7 +1021,11 @@ fn commit_ledger(
     PreservationLedger { entries }
 }
 
-fn write_column(writer: &mut Writer<Vec<u8>>, column: u32, width: f64) -> Result<(), ConvertError> {
+pub(crate) fn write_column(
+    writer: &mut Writer<Vec<u8>>,
+    column: u32,
+    width: f64,
+) -> Result<(), ConvertError> {
     let mut start = BytesStart::new("col");
     let column = column.to_string();
     let width = width.to_string();
@@ -1231,7 +1257,7 @@ fn rewrite_sheet_state(
     Ok(replacement)
 }
 
-fn validate_sheet_name(name: &str) -> Result<(), ConvertError> {
+pub(crate) fn validate_sheet_name(name: &str) -> Result<(), ConvertError> {
     if name.is_empty()
         || name.chars().count() > 31
         || name
@@ -1243,13 +1269,26 @@ fn validate_sheet_name(name: &str) -> Result<(), ConvertError> {
     Ok(())
 }
 
-fn xml_text(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+pub(crate) fn xml_text(value: &str) -> String {
+    let Some(first) = value.find(['&', '<', '>', '"', '\'']) else {
+        return value.to_string();
+    };
+    let mut escaped = String::with_capacity(value.len() + 8);
+    escaped.push_str(&value[..first]);
+    for character in value[first..].chars() {
+        escaped.push_str(match character {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            _ => {
+                escaped.push(character);
+                continue;
+            }
+        });
+    }
+    escaped
 }
 
 fn build_content_types(sheet_count: usize) -> String {
@@ -1661,6 +1700,143 @@ pub fn xlsx_inspect_workbook_constraints(
         }
     }
     Ok(XlsxWorkbookConstraints { sheets })
+}
+
+/// One formula cell found by [`xlsx_inspect_formulas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XlsxFormulaInspection {
+    /// Worksheet name.
+    pub sheet: String,
+    /// A1 address.
+    pub address: String,
+    /// Formula text without a leading `=`.
+    pub formula: String,
+}
+
+/// List formula cells in an XLSX package, optionally limited to one sheet and
+/// one A1 rectangle.
+pub fn xlsx_inspect_formulas(
+    bytes: &[u8],
+    sheet_name: Option<&str>,
+    range: Option<&str>,
+    max_results: u32,
+) -> Result<Vec<XlsxFormulaInspection>, ConvertError> {
+    let parts = archive_parts(bytes)?;
+    let workbook = parts
+        .get("xl/workbook.xml")
+        .ok_or_else(|| ConvertError::MissingPart { part: "xl/workbook.xml".into() })?;
+    let rels = parts.get("xl/_rels/workbook.xml.rels");
+    let targets = rels.map(|xml| workbook_rel_targets(xml)).unwrap_or_default();
+    let span = match range {
+        Some(address) => Some(parse_address_span(address)?),
+        None => None,
+    };
+    let mut found = Vec::new();
+    let mut reader = Reader::from_reader(workbook.as_slice());
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) | Event::Empty(start) if start.name().as_ref() == b"sheet" => {
+                let name = attribute(&start, b"name")
+                    .and_then(|value| String::from_utf8(value).ok())
+                    .ok_or_else(|| ConvertError::malformed("workbook sheet has no name"))?;
+                if sheet_name.is_some_and(|wanted| wanted != name) {
+                    continue;
+                }
+                let rid = attribute(&start, b"r:id").or_else(|| attribute(&start, b"id"));
+                let Some(part) = rid.and_then(|id| targets.get(id.as_slice()).cloned()) else {
+                    continue;
+                };
+                let Some(xml) = parts.get(&part) else {
+                    continue;
+                };
+                collect_sheet_formulas(xml, &name, span, max_results, &mut found)?;
+                if max_results > 0 && found.len() as u32 >= max_results {
+                    break;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+fn parse_address_span(address: &str) -> Result<(u32, u32, u32, u32), ConvertError> {
+    let cleaned = address.replace('$', "");
+    let (first, last) = cleaned.split_once(':').unwrap_or((cleaned.as_str(), cleaned.as_str()));
+    let (first_row, first_column) = parse_address(first)?;
+    let (last_row, last_column) = parse_address(last)?;
+    Ok((
+        first_row.min(last_row),
+        last_row.max(first_row),
+        first_column.min(last_column),
+        last_column.max(first_column),
+    ))
+}
+
+fn collect_sheet_formulas(
+    xml: &[u8],
+    sheet: &str,
+    span: Option<(u32, u32, u32, u32)>,
+    max_results: u32,
+    found: &mut Vec<XlsxFormulaInspection>,
+) -> Result<(), ConvertError> {
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut address = String::new();
+    let mut in_formula = false;
+    let mut formula = String::new();
+    loop {
+        match reader.read_event().map_err(xml_error)? {
+            Event::Start(start) | Event::Empty(start) => match start.name().as_ref() {
+                b"c" => {
+                    address = attribute(&start, b"r")
+                        .and_then(|value| String::from_utf8(value).ok())
+                        .unwrap_or_default();
+                }
+                b"f" => {
+                    in_formula = true;
+                    formula.clear();
+                }
+                _ => {}
+            },
+            Event::Text(text) if in_formula => {
+                formula.push_str(
+                    &quick_xml::escape::unescape(&String::from_utf8_lossy(text.as_ref()))
+                        .map(|value| value.into_owned())
+                        .unwrap_or_default(),
+                );
+            }
+            Event::End(end) if end.name().as_ref() == b"f" => {
+                in_formula = false;
+                if formula.is_empty() || address.is_empty() {
+                    continue;
+                }
+                if let Some((first_row, last_row, first_column, last_column)) = span {
+                    let (row, column) = parse_address(&address)?;
+                    if row < first_row
+                        || row > last_row
+                        || column < first_column
+                        || column > last_column
+                    {
+                        continue;
+                    }
+                }
+                found.push(XlsxFormulaInspection {
+                    sheet: sheet.to_string(),
+                    address: address.clone(),
+                    formula: formula.clone(),
+                });
+                if max_results > 0 && found.len() as u32 >= max_results {
+                    return Ok(());
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn workbook_rel_targets(xml: &[u8]) -> BTreeMap<Vec<u8>, String> {
@@ -2237,7 +2413,11 @@ fn rewrite_cloned_row(
     Ok(writer.into_inner())
 }
 
-fn rewrite_reference_attr(start: &BytesStart<'_>, name: &[u8], value: &str) -> BytesStart<'static> {
+pub(crate) fn rewrite_reference_attr(
+    start: &BytesStart<'_>,
+    name: &[u8],
+    value: &str,
+) -> BytesStart<'static> {
     let mut replacement =
         BytesStart::new(String::from_utf8_lossy(start.name().as_ref()).into_owned());
     for attr in start.attributes().flatten() {
@@ -2315,7 +2495,7 @@ pub fn pptx_edit_embedded_xlsx_cell_at(
     )
 }
 
-fn write_changed_part(
+pub(crate) fn write_changed_part(
     bytes: &[u8],
     original: &BTreeMap<String, Vec<u8>>,
     part: &str,
@@ -2338,7 +2518,7 @@ fn write_changed_part(
     Ok((output, PreservationLedger { entries }))
 }
 
-fn archive_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ConvertError> {
+pub(crate) fn archive_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, ConvertError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| {
         ConvertError::malformed(format!("not a readable XLSX archive: {error}"))
     })?;
@@ -2523,7 +2703,7 @@ fn worksheet_column_style(xml: &[u8], target_column: u32) -> Result<Option<Strin
     }
 }
 
-fn parse_address(address: &str) -> Result<(u32, u32), ConvertError> {
+pub(crate) fn parse_address(address: &str) -> Result<(u32, u32), ConvertError> {
     let split = address
         .find(|character: char| character.is_ascii_digit())
         .ok_or_else(|| ConvertError::malformed("invalid XLSX cell address"))?;
@@ -2588,7 +2768,7 @@ fn rewrite_table_reference(xml: &[u8], reference: &str) -> Result<Vec<u8>, Conve
     Ok(writer.into_inner())
 }
 
-fn write_cell(
+pub(crate) fn write_cell(
     writer: &mut Writer<Vec<u8>>,
     original: &BytesStart<'_>,
     address: &str,
@@ -2657,6 +2837,23 @@ fn write_cell(
             writer.write_event(Event::Start(cell))?;
             write_text_element(writer, "f", formula)?;
         }
+        XlsxCellEdit::SetDataTable { range, row_input, column_input } => {
+            let two_d = !row_input.is_empty() && !column_input.is_empty();
+            let dtr = if !row_input.is_empty() && column_input.is_empty() { "1" } else { "0" };
+            let mut formula = BytesStart::new("f");
+            formula.push_attribute(("t", "dataTable"));
+            formula.push_attribute(("ref", range.as_str()));
+            formula.push_attribute(("dt2D", if two_d { "1" } else { "0" }));
+            formula.push_attribute(("dtr", dtr));
+            if !column_input.is_empty() {
+                formula.push_attribute(("r1", column_input.as_str()));
+            }
+            if !row_input.is_empty() {
+                formula.push_attribute(("r2", row_input.as_str()));
+            }
+            writer.write_event(Event::Start(cell))?;
+            writer.write_event(Event::Empty(formula))?;
+        }
         XlsxCellEdit::Clear => writer.write_event(Event::Start(cell))?,
     }
     writer.write_event(Event::End(BytesEnd::new("c")))?;
@@ -2677,7 +2874,7 @@ fn validate_rich_text_runs(runs: &[XlsxRichTextRun]) -> Result<(), ConvertError>
     Ok(())
 }
 
-fn write_text_element(
+pub(crate) fn write_text_element(
     writer: &mut Writer<Vec<u8>>,
     name: &str,
     text: &str,
@@ -2688,7 +2885,7 @@ fn write_text_element(
     Ok(())
 }
 
-fn attribute(start: &BytesStart<'_>, name: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn attribute(start: &BytesStart<'_>, name: &[u8]) -> Option<Vec<u8>> {
     start
         .attributes()
         .flatten()
@@ -2696,7 +2893,7 @@ fn attribute(start: &BytesStart<'_>, name: &[u8]) -> Option<Vec<u8>> {
         .map(|attr| attr.value.into_owned())
 }
 
-fn zip_error(error: zip::result::ZipError) -> ConvertError {
+pub(crate) fn zip_error(error: zip::result::ZipError) -> ConvertError {
     ConvertError::malformed(format!("cannot write XLSX archive: {error}"))
 }
 
@@ -2971,7 +3168,7 @@ mod package_cost_tests {
     }
 }
 
-fn xml_error(error: quick_xml::Error) -> ConvertError {
+pub(crate) fn xml_error(error: quick_xml::Error) -> ConvertError {
     ConvertError::malformed(format!("cannot write XLSX XML: {error}"))
 }
 
@@ -3999,6 +4196,34 @@ mod tests {
         let constraints = xlsx_inspect_workbook_constraints(&protected).unwrap();
         assert!(constraints.sheets[0].protected);
         assert!(constraints.sheets[0].data_validation_count >= 1);
+    }
+
+    #[test]
+    fn inspect_formulas_lists_cells_and_honours_range_and_cap() {
+        let bytes = fixture();
+        let all = xlsx_inspect_formulas(&bytes, None, None, 0).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                XlsxFormulaInspection {
+                    sheet: "Locked".into(),
+                    address: "A1".into(),
+                    formula: "1+2".into(),
+                },
+                XlsxFormulaInspection {
+                    sheet: "Locked".into(),
+                    address: "B2".into(),
+                    formula: "A2".into(),
+                },
+            ]
+        );
+        let ranged = xlsx_inspect_formulas(&bytes, Some("Locked"), Some("B2"), 50).unwrap();
+        assert_eq!(ranged.len(), 1);
+        assert_eq!(ranged[0].address, "B2");
+        let capped = xlsx_inspect_formulas(&bytes, None, None, 1).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].address, "A1");
+        assert!(xlsx_inspect_formulas(b"not-an-xlsx", None, None, 0).is_err());
     }
 
     #[test]

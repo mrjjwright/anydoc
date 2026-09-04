@@ -200,6 +200,35 @@ pub enum SourceMetadata {
         protected: bool,
         /// How many `dataValidation` records the worksheet declares.
         data_validation_count: u32,
+        /// Every validation the worksheet declares, one entry each, as
+        /// `sqref|type|operator|formula1|formula2`.
+        data_validations: Vec<String>,
+        /// Every conditional formatting rule the worksheet declares, one entry
+        /// each, as `sqref|type|operator|priority|text`.
+        conditional_formats: Vec<String>,
+        /// Merged regions, as the worksheet states them.
+        merges: Vec<String>,
+        /// Rows held by a frozen pane, zero when none are.
+        frozen_rows: u32,
+        /// Columns held by a frozen pane, zero when none are.
+        frozen_columns: u32,
+        /// Tab colour as 8-digit ARGB, empty when the sheet states none.
+        tab_color: String,
+        /// Whether the first sheet view draws grid lines.
+        show_grid_lines: bool,
+        /// Declared default row height in points.
+        default_row_height: Option<f64>,
+        /// Declared default column width in character units.
+        default_column_width: Option<f64>,
+        /// Plain notes, one entry each, as `cell|author|text`.
+        notes: Vec<String>,
+        /// Comment threads, one entry each, as `cell|author|done|text`, with
+        /// the messages of the thread separated by ` / `.
+        comments: Vec<String>,
+        /// Pictures, shapes and charts on the sheet, as `kind|name`.
+        drawings: Vec<String>,
+        /// Sparkline groups, one entry each, as `type|source|cell`.
+        sparklines: Vec<String>,
     },
     /// One native spreadsheet cell.
     Cell(Box<SpreadsheetCellSource>),
@@ -224,6 +253,20 @@ pub enum SourceMetadata {
         display_name: String,
         /// Native table range.
         reference: String,
+        /// Name of the sheet the table sits on.
+        sheet_name: String,
+        /// Built-in table style, empty when the table states none.
+        style: String,
+        /// Whether the table shows a header row.
+        show_headers: bool,
+        /// Whether the table shows a totals row.
+        show_totals: bool,
+        /// Whether column stripes are on.
+        show_banded_columns: bool,
+        /// Whether the header auto-filter is present.
+        show_filter_button: bool,
+        /// Column names in table order.
+        columns: Vec<String>,
     },
     /// Preserved spreadsheet content that is not yet addressable or editable.
     SpreadsheetUnsupported {
@@ -347,6 +390,12 @@ pub struct SpreadsheetCellStyle {
     pub bold: bool,
     /// Whether the resolved font is italic.
     pub italic: bool,
+    /// Resolved font colour as 8-digit ARGB, or `theme:N`, empty when unstated.
+    pub font_color: String,
+    /// Resolved underline: empty, `single` or `double`.
+    pub underline: String,
+    /// Whether the resolved font is struck through.
+    pub strike: bool,
     /// Stable summary of the native fill definition.
     pub fill: String,
     /// Stable summary of the native border definition.
@@ -357,6 +406,12 @@ pub struct SpreadsheetCellStyle {
     pub vertical_alignment: String,
     /// Whether text wrapping is enabled.
     pub wrap_text: bool,
+    /// Whether text shrinks to fit the column.
+    pub shrink_to_fit: bool,
+    /// Resolved text rotation in degrees.
+    pub text_rotation: i32,
+    /// Resolved indent steps.
+    pub indent: u32,
     /// Cell protection lock flag when stated.
     pub locked: Option<bool>,
     /// Cell formula-hidden flag when stated.
