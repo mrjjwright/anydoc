@@ -193,6 +193,16 @@ impl DocxSource {
         locator
     }
 
+    fn set_paragraph_text(&mut self, locator: &SourceLocator, text: String) {
+        let paragraph = self
+            .map
+            .nodes
+            .iter_mut()
+            .find(|node| node.locator == *locator)
+            .expect("a paragraph source node is recorded before its content is walked");
+        paragraph.text = Some(text);
+    }
+
     fn run(
         &mut self,
         paragraph: &SourceLocator,
@@ -558,9 +568,18 @@ fn parse_paragraph(p: &Element, ctx: &Ctx) -> Result<(ParaKind, Vec<Piece>), Con
         _ => {}
     }
 
-    let mut walker = InlineWalker::new(ctx, paragraph_level, paragraph_locator);
+    let mut walker = InlineWalker::new(ctx, paragraph_level, paragraph_locator.clone());
     walker.walk(p)?;
-    Ok((kind, walker.finish()))
+    let pieces = walker.finish();
+    let text = pieces
+        .iter()
+        .filter_map(|piece| match piece {
+            Piece::Inlines(inlines) => Some(crate::model::inlines_to_plain_text(inlines)),
+            Piece::Blocks(_) => None,
+        })
+        .collect::<String>();
+    ctx.source.borrow_mut().set_paragraph_text(&paragraph_locator, text);
+    Ok((kind, pieces))
 }
 
 /// Resolve a paragraph's effective numbering per ECMA-376: the direct

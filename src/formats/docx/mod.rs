@@ -657,6 +657,14 @@ mod tests {
             crate::to_markdown_bytes(&bytes, crate::Format::Docx).unwrap(),
             "[x] Accepted\n\n[ ] Declined\n"
         );
+        let paragraph_text: Vec<_> = parsed
+            .source
+            .nodes
+            .iter()
+            .filter(|node| node.locator.kind == SourceNodeKind::Paragraph)
+            .map(|node| node.text.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(paragraph_text, ["[x] Accepted", "[ ] Declined"]);
     }
 
     #[test]
