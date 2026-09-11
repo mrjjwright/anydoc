@@ -212,6 +212,8 @@ pub enum SourceMetadata {
         frozen_rows: u32,
         /// Columns held by a frozen pane, zero when none are.
         frozen_columns: u32,
+        /// Worksheet auto-filter range, empty when none is present.
+        auto_filter: String,
         /// Tab colour as 8-digit ARGB, empty when the sheet states none.
         tab_color: String,
         /// Whether the first sheet view draws grid lines.

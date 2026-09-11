@@ -270,6 +270,7 @@ pub struct SourceMetadata {
     pub merges: Option<Vec<String>>,
     pub frozen_rows: Option<u32>,
     pub frozen_columns: Option<u32>,
+    pub auto_filter: Option<String>,
     pub tab_color: Option<String>,
     pub show_grid_lines: Option<bool>,
     pub default_row_height: Option<f64>,
@@ -1132,6 +1133,7 @@ fn metadata(value: model::SourceMetadata) -> SourceMetadata {
             merges,
             frozen_rows,
             frozen_columns,
+            auto_filter,
             tab_color,
             show_grid_lines,
             default_row_height,
@@ -1156,6 +1158,7 @@ fn metadata(value: model::SourceMetadata) -> SourceMetadata {
             out.merges = Some(merges);
             out.frozen_rows = Some(frozen_rows);
             out.frozen_columns = Some(frozen_columns);
+            out.auto_filter = Some(auto_filter);
             out.tab_color = Some(tab_color);
             out.show_grid_lines = Some(show_grid_lines);
             out.default_row_height = default_row_height;
@@ -2535,6 +2538,10 @@ pub struct XlsxPlanSheet {
     pub cells: Vec<XlsxPlanCell>,
     pub row_heights: Vec<XlsxPlanRowHeight>,
     pub column_widths: Vec<XlsxPlanColumnWidth>,
+    /// One-based worksheet columns to remove. Remaining cells shift left.
+    pub delete_columns: Option<Vec<u32>>,
+    /// Replace the worksheet auto-filter range. Empty removes it.
+    pub auto_filter: Option<String>,
     pub merges: Vec<String>,
     pub unmerges: Vec<String>,
     /// Both counts zero unfreezes the sheet. Absent leaves the panes alone.
@@ -2788,6 +2795,8 @@ pub fn xlsx_apply_plan(bytes: Uint8Array, plan: XlsxPlan) -> Result<WriteResult>
                     .into_iter()
                     .map(|item| (item.column, item.width))
                     .collect(),
+                delete_columns: sheet.delete_columns.unwrap_or_default(),
+                auto_filter: sheet.auto_filter,
                 merges: sheet.merges,
                 unmerges: sheet.unmerges,
                 freeze: sheet

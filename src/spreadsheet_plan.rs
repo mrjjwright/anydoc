@@ -16,7 +16,7 @@ use crate::spreadsheet::{
 use crate::spreadsheet_drawing::{
     XlsxChart, XlsxComment, XlsxDrawingImage, XlsxDrawingShape, XlsxSparklineGroup, XlsxTheme,
 };
-use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Cursor, Read};
@@ -347,6 +347,11 @@ pub struct XlsxSheetPlan {
     pub row_heights: Vec<(u32, f64)>,
     /// One-based column number and its width in character units.
     pub column_widths: Vec<(u32, f64)>,
+    /// One-based worksheet columns to remove. The remaining cells shift left.
+    pub delete_columns: Vec<u32>,
+    /// Replace the worksheet auto-filter range. An empty string removes it;
+    /// absence leaves it unchanged.
+    pub auto_filter: Option<String>,
     /// Regions to merge, as A1 ranges.
     pub merges: Vec<String>,
     /// Regions to unmerge, as A1 ranges.
@@ -1253,6 +1258,8 @@ struct PreparedRow {
 /// One worksheet's whole share of the plan, ready to write in one pass.
 #[derive(Debug, Clone, Default)]
 struct PreparedSheet {
+    /// The source bytes already carry a worksheet-wide structural edit.
+    structure_changed: bool,
     rows: Vec<PreparedRow>,
     widths: BTreeMap<u32, f64>,
     merges: Vec<String>,
@@ -1293,7 +1300,8 @@ struct PreparedSheet {
 
 impl PreparedSheet {
     fn touches_nothing(&self) -> bool {
-        self.rows.is_empty()
+        !self.structure_changed
+            && self.rows.is_empty()
             && self.widths.is_empty()
             && self.freeze.is_none()
             && self.dimension.is_none()
@@ -1502,6 +1510,342 @@ const SPARKLINE_EXTENSION_URI: &str = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}";
 
 fn worksheet_rank(name: &[u8]) -> usize {
     WORKSHEET_ORDER.iter().position(|one| one.as_bytes() == name).unwrap_or(WORKSHEET_ORDER.len())
+}
+
+fn deleted_columns(columns: &[u32]) -> Result<BTreeSet<u32>, ConvertError> {
+    let mut deleted = BTreeSet::new();
+    for column in columns {
+        if *column == 0 || *column > 16_384 {
+            return Err(ConvertError::malformed("an XLSX column number is between 1 and 16384"));
+        }
+        deleted.insert(*column);
+    }
+    Ok(deleted)
+}
+
+fn shifted_column(column: u32, deleted: &BTreeSet<u32>) -> Option<u32> {
+    if deleted.contains(&column) {
+        return None;
+    }
+    let before = deleted.range(..column).count() as u32;
+    Some(column - before)
+}
+
+fn shifted_region(reference: &str, deleted: &BTreeSet<u32>) -> Option<String> {
+    let ((first_row, first_column), (last_row, last_column)) = parse_region(reference).ok()?;
+    let mut first = first_column;
+    while first <= last_column && deleted.contains(&first) {
+        first += 1;
+    }
+    let mut last = last_column;
+    while last >= first && deleted.contains(&last) {
+        last -= 1;
+    }
+    if first > last {
+        return None;
+    }
+    Some(region_text(
+        (first_row, shifted_column(first, deleted)?),
+        (last_row, shifted_column(last, deleted)?),
+    ))
+}
+
+fn shifted_sqref(reference: &str, deleted: &BTreeSet<u32>) -> Option<String> {
+    let shifted = reference
+        .split_whitespace()
+        .filter_map(|one| shifted_region(one, deleted))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!shifted.is_empty()).then_some(shifted)
+}
+
+fn shifted_column_spans(spans: &str, deleted: &BTreeSet<u32>) -> Option<String> {
+    let shifted = spans
+        .split_whitespace()
+        .filter_map(|span| {
+            let (first, last) = span.split_once(':')?;
+            let first = first.parse::<u32>().ok()?;
+            let last = last.parse::<u32>().ok()?;
+            let reference = format!("{}1:{}1", column_letters(first), column_letters(last));
+            let changed = shifted_region(&reference, deleted)?;
+            let ((_, first), (_, last)) = parse_region(&changed).ok()?;
+            Some(format!("{first}:{last}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!shifted.is_empty()).then_some(shifted)
+}
+
+fn shifted_formula(formula: &str, deleted: &BTreeSet<u32>) -> String {
+    let bytes = formula.as_bytes();
+    let mut output = String::with_capacity(formula.len());
+    let mut at = 0usize;
+    let mut quoted = false;
+    while at < bytes.len() {
+        if bytes[at] == b'"' {
+            quoted = !quoted;
+            output.push('"');
+            at += 1;
+            continue;
+        }
+        if quoted {
+            output.push(bytes[at] as char);
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let absolute_column = bytes.get(at) == Some(&b'$');
+        if absolute_column {
+            at += 1;
+        }
+        let letters_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_alphabetic) {
+            at += 1;
+        }
+        let letters_end = at;
+        let absolute_row = bytes.get(at) == Some(&b'$');
+        if absolute_row {
+            at += 1;
+        }
+        let digits_start = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        let prior_is_name =
+            start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let next_is_name =
+            bytes.get(at).is_some_and(|one| one.is_ascii_alphanumeric() || *one == b'_');
+        let looks_like_cell = letters_end > letters_start
+            && digits_start < at
+            && !prior_is_name
+            && !next_is_name
+            && bytes.get(at) != Some(&b'(');
+        if looks_like_cell {
+            let token = &formula[start..at];
+            if let Ok((row, column)) = parse_address(token) {
+                match shifted_column(column, deleted) {
+                    Some(column) => {
+                        if absolute_column {
+                            output.push('$');
+                        }
+                        output.push_str(&column_letters(column));
+                        if absolute_row {
+                            output.push('$');
+                        }
+                        output.push_str(&row.to_string());
+                    }
+                    None => output.push_str("#REF!"),
+                }
+                continue;
+            }
+        }
+        output.push_str(&formula[start..at.max(start + 1)]);
+        if at == start {
+            at += 1;
+        }
+    }
+    output
+}
+
+/// Apply worksheet-wide structural changes before the ordinary cell plan.
+/// This is one linear pass over the already-inflated worksheet part.
+fn rewrite_worksheet_structure(
+    xml: &[u8],
+    columns: &[u32],
+    auto_filter: Option<&str>,
+) -> Result<Vec<u8>, ConvertError> {
+    let deleted = deleted_columns(columns)?;
+    if let Some(reference) = auto_filter
+        && !reference.is_empty()
+    {
+        parse_region(reference)?;
+    }
+    if deleted.is_empty() && auto_filter.is_none() {
+        return Ok(xml.to_vec());
+    }
+
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len()));
+    let mut depth = 0usize;
+    let mut filter_written = false;
+    let mut in_formula = false;
+    let filter_rank = worksheet_rank(b"autoFilter");
+
+    loop {
+        let event = reader.read_event().map_err(xml_error)?.into_owned();
+        let opening = match &event {
+            Event::Eof => break,
+            Event::Start(start) => Some((start.clone(), true)),
+            Event::Empty(start) => Some((start.clone(), false)),
+            _ => None,
+        };
+        if let Some((start, is_start)) = opening {
+            let level = depth;
+            if is_start {
+                depth += 1;
+            }
+            let name = start.name().as_ref().to_vec();
+            if level == 1
+                && !filter_written
+                && auto_filter.is_some()
+                && name.as_slice() != b"autoFilter"
+                && worksheet_rank(&name) > filter_rank
+            {
+                if let Some(reference) = auto_filter.filter(|one| !one.is_empty()) {
+                    write_raw(
+                        &mut writer,
+                        &format!("<autoFilter ref=\"{}\"/>", xml_text(reference)),
+                    );
+                }
+                filter_written = true;
+            }
+
+            if name.as_slice() == b"autoFilter" && level == 1 && auto_filter.is_some() {
+                if let Some(reference) = auto_filter.filter(|one| !one.is_empty()) {
+                    write_raw(
+                        &mut writer,
+                        &format!("<autoFilter ref=\"{}\"/>", xml_text(reference)),
+                    );
+                }
+                filter_written = true;
+                if is_start {
+                    crate::spreadsheet::skip_element(&mut reader)?;
+                    depth -= 1;
+                }
+                continue;
+            }
+
+            if name.as_slice() == b"c" {
+                let position = attribute(&start, b"r")
+                    .and_then(|value| String::from_utf8(value).ok())
+                    .and_then(|text| parse_address(&text).ok());
+                if let Some((row, column)) = position {
+                    let Some(column) = shifted_column(column, &deleted) else {
+                        if is_start {
+                            crate::spreadsheet::skip_element(&mut reader)?;
+                            depth -= 1;
+                        }
+                        continue;
+                    };
+                    let address = format!("{}{}", column_letters(column), row);
+                    writer.write_event(if is_start {
+                        Event::Start(with_attribute(&start, "r", Some(&address)))
+                    } else {
+                        Event::Empty(with_attribute(&start, "r", Some(&address)))
+                    })?;
+                    continue;
+                }
+            }
+
+            if name.as_slice() == b"f" && is_start {
+                in_formula = true;
+            }
+
+            if name.as_slice() == b"col" {
+                if let (Some(first), Some(last)) =
+                    (numeric_attribute(&start, b"min"), numeric_attribute(&start, b"max"))
+                {
+                    let mut segment_start = first;
+                    for removed in
+                        deleted.range(first..=last).copied().chain(std::iter::once(last + 1))
+                    {
+                        if segment_start < removed {
+                            let shifted_first =
+                                shifted_column(segment_start, &deleted).unwrap_or(1);
+                            let shifted_last =
+                                shifted_column(removed - 1, &deleted).unwrap_or(shifted_first);
+                            let changed =
+                                with_attribute(&start, "min", Some(&shifted_first.to_string()));
+                            let changed =
+                                with_attribute(&changed, "max", Some(&shifted_last.to_string()));
+                            writer.write_event(Event::Empty(changed))?;
+                        }
+                        segment_start = removed.saturating_add(1);
+                    }
+                    if is_start {
+                        crate::spreadsheet::skip_element(&mut reader)?;
+                        depth -= 1;
+                    }
+                    continue;
+                }
+            }
+
+            let range_attribute = match name.as_slice() {
+                b"dimension" | b"mergeCell" | b"autoFilter" | b"hyperlink" => Some("ref"),
+                b"conditionalFormatting" | b"dataValidation" | b"ignoredError" => Some("sqref"),
+                _ => None,
+            };
+            if let Some(attribute_name) = range_attribute {
+                let original = attribute(&start, attribute_name.as_bytes())
+                    .and_then(|value| String::from_utf8(value).ok());
+                if let Some(original) = original {
+                    let shifted = if attribute_name == "sqref" {
+                        shifted_sqref(&original, &deleted)
+                    } else {
+                        shifted_region(&original, &deleted)
+                    };
+                    let Some(shifted) = shifted else {
+                        if is_start {
+                            crate::spreadsheet::skip_element(&mut reader)?;
+                            depth -= 1;
+                        }
+                        continue;
+                    };
+                    writer.write_event(if is_start {
+                        Event::Start(with_attribute(&start, attribute_name, Some(&shifted)))
+                    } else {
+                        Event::Empty(with_attribute(&start, attribute_name, Some(&shifted)))
+                    })?;
+                    continue;
+                }
+            }
+
+            if name.as_slice() == b"row" {
+                let spans = attribute(&start, b"spans")
+                    .and_then(|value| String::from_utf8(value).ok())
+                    .and_then(|value| shifted_column_spans(&value, &deleted));
+                if attribute(&start, b"spans").is_some() {
+                    writer.write_event(if is_start {
+                        Event::Start(with_attribute(&start, "spans", spans.as_deref()))
+                    } else {
+                        Event::Empty(with_attribute(&start, "spans", spans.as_deref()))
+                    })?;
+                    continue;
+                }
+            }
+            writer.write_event(event)?;
+            continue;
+        }
+
+        if let Event::End(end) = &event {
+            depth = depth.saturating_sub(1);
+            if end.name().as_ref() == b"f" {
+                in_formula = false;
+            }
+            if end.name().as_ref() == b"worksheet" && !filter_written && auto_filter.is_some() {
+                if let Some(reference) = auto_filter.filter(|one| !one.is_empty()) {
+                    write_raw(
+                        &mut writer,
+                        &format!("<autoFilter ref=\"{}\"/>", xml_text(reference)),
+                    );
+                }
+                filter_written = true;
+            }
+        }
+        if let Event::Text(text) = &event
+            && in_formula
+        {
+            let encoded = String::from_utf8_lossy(text.as_ref());
+            let decoded = quick_xml::escape::unescape(&encoded)
+                .map_err(|_| ConvertError::malformed("worksheet formula text is not readable"))?;
+            let shifted = shifted_formula(&decoded, &deleted);
+            writer.write_event(Event::Text(BytesText::new(&shifted)))?;
+            continue;
+        }
+        writer.write_event(event)?;
+    }
+    Ok(writer.into_inner())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3453,6 +3797,11 @@ pub fn xlsx_apply_plan(
             Some(body) => body.clone(),
             None => read(&part)?.ok_or_else(|| ConvertError::MissingPart { part: part.clone() })?,
         };
+        let body = rewrite_worksheet_structure(
+            &body,
+            &sheet_plan.delete_columns,
+            sheet_plan.auto_filter.as_deref(),
+        )?;
         sources.push((part, body));
     }
 
@@ -4392,6 +4741,7 @@ fn prepare_sheet(
         row.cells.sort_by_key(|cell| cell.column);
     }
     Ok(PreparedSheet {
+        structure_changed: !plan.delete_columns.is_empty() || plan.auto_filter.is_some(),
         rows: ordered,
         widths,
         merges,
@@ -5450,6 +5800,58 @@ mod tests {
         assert_eq!(a1.style.as_ref().map(|style| style.bold), Some(true));
         assert_eq!(b1.style.as_ref().map(|style| style.bold), Some(true));
     }
+
+    #[test]
+    fn a_plan_deletes_worksheet_columns_and_sets_the_auto_filter() {
+        let input = xlsx_build(&XlsxBuildWorkbook {
+            sheets: vec![XlsxBuildSheet {
+                name: "Data".into(),
+                rows: vec![
+                    vec![
+                        text_cell("Order"),
+                        text_cell(""),
+                        text_cell("Amount"),
+                        text_cell("Total"),
+                    ],
+                    vec![
+                        text_cell("A-100"),
+                        text_cell("drop"),
+                        crate::spreadsheet::XlsxBuildCell {
+                            value: Some(XlsxValue::Number(125.0)),
+                            ..Default::default()
+                        },
+                        crate::spreadsheet::XlsxBuildCell {
+                            formula: Some("A2+C2".into()),
+                            ..Default::default()
+                        },
+                    ],
+                ],
+                ..Default::default()
+            }],
+            styles: vec![],
+        })
+        .unwrap();
+        let (output, ledger) = xlsx_apply_plan(
+            &input,
+            &XlsxPlan {
+                sheets: vec![XlsxSheetPlan {
+                    name: "Data".into(),
+                    delete_columns: vec![2],
+                    auto_filter: Some("A1:C2".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sheet = part(&output, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains("<autoFilter ref=\"A1:C2\"/>"), "{sheet}");
+        assert!(!sheet.contains("drop"), "{sheet}");
+        assert!(sheet.contains("r=\"B1\""), "{sheet}");
+        assert!(sheet.contains("r=\"C2\""), "{sheet}");
+        assert!(sheet.contains("<f>A2+B2</f>"), "{sheet}");
+        assert_eq!(ledger.entries.iter().filter(|entry| !entry.byte_identical).count(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -5715,6 +6117,38 @@ mod plan_cost_tests {
             ratio < 8.0,
             "4x the cells cost {ratio:.1}x the time ({small:?} then {large:?}), \
              which is worse than linear in real content"
+        );
+    }
+
+    /// Structural edits cost one linear worksheet pass and stay inside the
+    /// same bounded worker used by the rest of the plan performance proof.
+    #[test]
+    fn deleting_columns_scales_linearly_with_real_cells() {
+        let measure = |cells: u32, label: &'static str| {
+            let bytes = workbook(cells, 4, 4 * 1024);
+            fastest(label, 3, move || {
+                xlsx_apply_plan(
+                    &bytes,
+                    &XlsxPlan {
+                        sheets: vec![XlsxSheetPlan {
+                            name: "Data".into(),
+                            delete_columns: vec![1],
+                            auto_filter: Some("A1:A1".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            })
+        };
+        let small = measure(2_000, "delete one column from 2k cells");
+        let large = measure(8_000, "delete one column from 8k cells");
+        assert!(large < BUDGET, "deleting from 8k cells took {large:?}, budget {BUDGET:?}");
+        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+        assert!(
+            ratio < 8.0,
+            "4x the real cells cost {ratio:.1}x the time ({small:?} then {large:?})"
         );
     }
 }

@@ -119,6 +119,7 @@ fn parse_with_source_kind(
                 merges: Vec::new(),
                 frozen_rows: 0,
                 frozen_columns: 0,
+                auto_filter: String::new(),
                 tab_color: String::new(),
                 show_grid_lines: true,
                 default_row_height: None,
@@ -687,6 +688,7 @@ fn append_xlsx_sheet_evidence(
     let mut merges: Vec<String> = Vec::new();
     let mut frozen_rows = 0u32;
     let mut frozen_columns = 0u32;
+    let mut auto_filter = String::new();
     let mut tab_color = String::new();
     let mut show_grid_lines = true;
     let mut default_row_height: Option<f64> = None;
@@ -878,6 +880,8 @@ fn append_xlsx_sheet_evidence(
                 if let Some(reference) = element.attr(MAIN, "ref") {
                     merges.push(reference);
                 }
+            } else if element.is(MAIN, "autoFilter") {
+                auto_filter = element.attr(MAIN, "ref").unwrap_or_default();
             } else if element.is(MAIN, "tabColor") {
                 if let Some(value) = element.attr(MAIN, "rgb") {
                     tab_color = value;
@@ -925,6 +929,7 @@ fn append_xlsx_sheet_evidence(
             merges: sheet_merges,
             frozen_rows: sheet_frozen_rows,
             frozen_columns: sheet_frozen_columns,
+            auto_filter: sheet_auto_filter,
             tab_color: sheet_tab_color,
             show_grid_lines: sheet_grid_lines,
             default_row_height: sheet_row_height,
@@ -943,6 +948,7 @@ fn append_xlsx_sheet_evidence(
             *sheet_merges = merges;
             *sheet_frozen_rows = frozen_rows;
             *sheet_frozen_columns = frozen_columns;
+            *sheet_auto_filter = auto_filter;
             *sheet_tab_color = tab_color;
             *sheet_grid_lines = show_grid_lines;
             *sheet_sparklines = sparklines;

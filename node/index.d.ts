@@ -683,6 +683,7 @@ export interface SourceMetadata {
   merges?: Array<string>
   frozenRows?: number
   frozenColumns?: number
+  autoFilter?: string
   tabColor?: string
   showGridLines?: boolean
   defaultRowHeight?: number
@@ -1146,6 +1147,10 @@ export interface XlsxPlanSheet {
   cells: Array<XlsxPlanCell>
   rowHeights: Array<XlsxPlanRowHeight>
   columnWidths: Array<XlsxPlanColumnWidth>
+  /** One-based worksheet columns to remove. Remaining cells shift left. */
+  deleteColumns?: Array<number>
+  /** Replace the worksheet auto-filter range. Empty removes it. */
+  autoFilter?: string
   merges: Array<string>
   unmerges: Array<string>
   /** Both counts zero unfreezes the sheet. Absent leaves the panes alone. */
