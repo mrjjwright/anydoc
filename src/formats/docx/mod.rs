@@ -630,6 +630,36 @@ mod tests {
     }
 
     #[test]
+    fn checkbox_content_controls_keep_their_native_state() {
+        let document = format!(
+            r#"<w:document {W} xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body><w:p>
+                <w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="1"/></w14:checkbox></w:sdtPr><w:sdtContent><w:r><w:t>☒</w:t></w:r></w:sdtContent></w:sdt>
+                <w:r><w:t> Accepted</w:t></w:r>
+            </w:p><w:p>
+                <w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="0"/></w14:checkbox></w:sdtPr><w:sdtContent><w:r><w:t>☐</w:t></w:r></w:sdtContent></w:sdt>
+                <w:r><w:t> Declined</w:t></w:r>
+            </w:p></w:body></w:document>"#
+        );
+        let bytes = docx_parts(&[("word/document.xml", &document)]);
+        let parsed = parse_with_source(&bytes).unwrap();
+        let text: Vec<_> = parsed
+            .document
+            .blocks
+            .iter()
+            .map(|block| match block {
+                Block::Paragraph(content) => crate::model::inlines_to_plain_text(content),
+                other => panic!("expected paragraph, got {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(text, ["[x] Accepted", "[ ] Declined"]);
+        assert_eq!(
+            crate::to_markdown_bytes(&bytes, crate::Format::Docx).unwrap(),
+            "[x] Accepted\n\n[ ] Declined\n"
+        );
+    }
+
+    #[test]
     fn list_labels_are_explicitly_synthetic_and_separate_from_content() {
         let document = format!(
             r#"<w:document {W}><w:body><w:p>

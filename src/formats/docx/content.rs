@@ -761,7 +761,12 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                         SourceLossKind::Flattened,
                         "w:sdt",
                     );
-                    if let Some(content) = child.find(ns::W, "sdtContent") {
+                    if let Some(checked) = docx_checkbox_state(child) {
+                        // A checkbox SDT's content is Word's display glyph for
+                        // the same state. Emit the semantic control once rather
+                        // than treating that glyph as ordinary text.
+                        self.push_unmapped(Inline::Checkbox(checked));
+                    } else if let Some(content) = child.find(ns::W, "sdtContent") {
                         self.walk(content)?;
                     }
                 }
@@ -1063,6 +1068,13 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
         }
         self.pieces
     }
+}
+
+fn docx_checkbox_state(sdt: &Element) -> Option<bool> {
+    let properties = sdt.find(ns::W, "sdtPr")?;
+    let checkbox = properties.find(ns::W14, "checkbox")?;
+    let value = checkbox.find(ns::W14, "checked")?.attr(ns::W14, "val")?;
+    Some(matches!(value, "1" | "true" | "on"))
 }
 
 fn normalized_inline_bytes(inline: &Inline) -> u32 {
