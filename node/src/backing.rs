@@ -309,6 +309,7 @@ pub struct SourceMetadata {
     pub preset_geometry: Option<String>,
     pub paragraph_style: Option<String>,
     pub list_level: Option<u32>,
+    pub hyperlink: Option<bool>,
     pub placeholder_type: Option<String>,
     pub placeholder_index: Option<String>,
     pub chart_type: Option<String>,
@@ -1081,9 +1082,10 @@ fn metadata(value: model::SourceMetadata) -> SourceMetadata {
             }
             out.native_nodes = properties.as_ref().map(native_nodes);
         }
-        M::DocxRun { properties } => {
+        M::DocxRun { properties, hyperlink } => {
             out.kind = "docxRun".into();
             out.native_nodes = properties.as_ref().map(native_nodes);
+            out.hyperlink = Some(hyperlink);
         }
         M::PptxParagraph { properties } => {
             out.kind = "pptxParagraph".into();

@@ -737,7 +737,8 @@ mod tests {
             .iter()
             .find(|node| node.text.as_deref() == Some("inserted"))
             .unwrap();
-        let Some(SourceMetadata::DocxRun { properties: Some(properties) }) = &run.metadata else {
+        let Some(SourceMetadata::DocxRun { properties: Some(properties), .. }) = &run.metadata
+        else {
             panic!("missing run properties")
         };
         let retained = format!("{properties:?}");
@@ -764,6 +765,30 @@ mod tests {
                 parsed.source.losses
             );
         }
+    }
+
+    #[test]
+    fn source_runs_record_hyperlink_membership() {
+        let document = format!(
+            r#"<w:document {W}><w:body><w:p>
+                <w:r><w:t>before </w:t></w:r>
+                <w:hyperlink w:anchor="section"><w:r><w:t>linked</w:t></w:r></w:hyperlink>
+                <w:r><w:t> after</w:t></w:r>
+            </w:p></w:body></w:document>"#
+        );
+        let parsed = parse_with_source(&docx_parts(&[("word/document.xml", &document)])).unwrap();
+        let memberships: Vec<_> = parsed
+            .source
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.metadata {
+                Some(SourceMetadata::DocxRun { hyperlink, .. }) => {
+                    Some((node.text.as_deref().unwrap_or(""), *hyperlink))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(memberships, [("before ", false), ("linked", true), (" after", false)]);
     }
 
     #[test]

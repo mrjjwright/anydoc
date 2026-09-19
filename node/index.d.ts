@@ -722,6 +722,7 @@ export interface SourceMetadata {
   presetGeometry?: string
   paragraphStyle?: string
   listLevel?: number
+  hyperlink?: boolean
   placeholderType?: string
   placeholderIndex?: string
   chartType?: string
@@ -761,6 +762,7 @@ export interface Style {
   bold: boolean
   italic: boolean
   strike: boolean
+  underline: boolean
   code: boolean
 }
 

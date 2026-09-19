@@ -150,6 +150,8 @@ pub enum SourceMetadata {
     DocxRun {
         /// The `w:rPr` tree, absent when the run has no properties.
         properties: Option<NativeElement>,
+        /// Whether this run is contained by a `w:hyperlink` element.
+        hyperlink: bool,
     },
     /// Complete native PPTX paragraph properties.
     PptxParagraph {

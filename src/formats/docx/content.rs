@@ -208,6 +208,7 @@ impl DocxSource {
         paragraph: &SourceLocator,
         text: String,
         properties: Option<NativeElement>,
+        hyperlink: bool,
     ) -> SourceLocator {
         let paragraph_ordinal = paragraph.path[0];
         let key = (self.part_id(&paragraph.part) as u32, paragraph_ordinal);
@@ -224,7 +225,7 @@ impl DocxSource {
         self.map.nodes.push(SourceNode {
             locator: locator.clone(),
             text: Some(text),
-            metadata: Some(SourceMetadata::DocxRun { properties }),
+            metadata: Some(SourceMetadata::DocxRun { properties, hyperlink }),
         });
         locator
     }
@@ -649,6 +650,7 @@ struct InlineWalker<'a, 'b, 'e> {
     fields: Vec<FieldFrame>,
     paragraph: SourceLocator,
     mapping_enabled: bool,
+    in_hyperlink: bool,
 }
 
 impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
@@ -661,6 +663,7 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
             fields: Vec::new(),
             paragraph,
             mapping_enabled: true,
+            in_hyperlink: false,
         }
     }
 
@@ -740,6 +743,7 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
                     let target = self.hyperlink_link_target(child);
                     let mut inner = InlineWalker::new(self.ctx, self.base, self.paragraph.clone());
                     inner.mapping_enabled = self.mapping_enabled && self.fields.is_empty();
+                    inner.in_hyperlink = true;
                     inner.walk(child)?;
                     let (content, attachments) = split_pieces(inner.finish());
                     if let Some(target) = target {
@@ -839,6 +843,7 @@ impl<'a, 'b, 'e> InlineWalker<'a, 'b, 'e> {
             &self.paragraph,
             native_run_text(run),
             run.find(ns::W, "rPr").map(native_element),
+            self.in_hyperlink,
         );
         let style = match run.find(ns::W, "rPr") {
             Some(rpr) => {
