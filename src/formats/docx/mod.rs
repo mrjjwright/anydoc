@@ -196,6 +196,7 @@ fn parse_inner(
         assets: &assets,
         source: &source,
     };
+    source.borrow_mut().number_paragraphs(body);
     let blocks = content::parse_blocks(body, &ctx)?;
 
     // Headers and footers are not part of the normalized reading flow, but
@@ -226,6 +227,7 @@ fn parse_inner(
         };
         let relationships = read_rels(&mut pkg.borrow_mut(), &rels_part_for(&part))?;
         let part_ctx = ctx.for_part(relationships, part);
+        source.borrow_mut().number_paragraphs(root);
         let _ = content::parse_blocks(root, &part_ctx)?;
     }
 
@@ -242,6 +244,7 @@ fn parse_inner(
         };
         let note_rels = read_rels(&mut pkg.borrow_mut(), &rels_part_for(&part))?;
         let note_ctx = ctx.for_part(note_rels, part);
+        source.borrow_mut().number_paragraphs(root);
         for note in root.find_all(ns::W, elem_name) {
             if matches!(
                 note.attr(ns::W, "type"),

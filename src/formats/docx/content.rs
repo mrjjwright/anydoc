@@ -104,7 +104,10 @@ pub(super) struct DocxSource {
     /// parts, so every hot counter keys by that index and no per-paragraph,
     /// per-run or per-image `String` is allocated.
     part_index: HashMap<String, u32>,
-    next_paragraph: Vec<u32>,
+    /// Each paragraph element's ordinal in its part, numbered once in document order the way
+    /// the writer counts: every `p` element, self-closing or nested, read or not. A paragraph
+    /// reached out of order, such as merged table-cell content, keeps its document ordinal.
+    paragraph_order: HashMap<*const Element, u32>,
     next_table: Vec<u32>,
     next_unknown: Vec<u32>,
     next_run: HashMap<(u32, u32), u32>,
@@ -168,14 +171,35 @@ impl DocxSource {
             feature: feature.into(),
         });
     }
+    /// Number every paragraph of one part before it is read. Parts are read one at a time,
+    /// so the numbers of the part before are no longer needed.
+    pub(super) fn number_paragraphs(&mut self, root: &Element) {
+        self.paragraph_order.clear();
+        let mut next = 0u32;
+        let mut stack = vec![root];
+        while let Some(element) = stack.pop() {
+            if element.local == "p" {
+                self.paragraph_order.insert(element as *const Element, next);
+                next += 1;
+            }
+            // Children go on the stack in reverse, so they come off in document order.
+            let at = stack.len();
+            stack.extend(element.child_elems());
+            stack[at..].reverse();
+        }
+    }
+
     fn paragraph(
         &mut self,
+        element: &Element,
         part: &str,
         native_id: Option<String>,
         properties: Option<NativeElement>,
     ) -> SourceLocator {
-        let part_id = self.part_id(part);
-        let ordinal = *slot(&mut self.next_paragraph, part_id);
+        let ordinal = *self
+            .paragraph_order
+            .get(&(element as *const Element))
+            .expect("a part's paragraphs are numbered before the part is read");
         let locator = SourceLocator {
             format: "docx".into(),
             part: part.to_string(),
@@ -184,7 +208,6 @@ impl DocxSource {
             native_name: None,
             path: vec![ordinal],
         };
-        self.next_paragraph[part_id] = ordinal + 1;
         self.map.nodes.push(SourceNode {
             locator: locator.clone(),
             text: None,
@@ -496,6 +519,7 @@ fn emit_paragraph(kind: ParaKind, pieces: Vec<Piece>, blocks: &mut Vec<Block>, r
 fn parse_paragraph(p: &Element, ctx: &Ctx) -> Result<(ParaKind, Vec<Piece>), ConvertError> {
     let ppr = p.find(ns::W, "pPr");
     let paragraph_locator = ctx.source.borrow_mut().paragraph(
+        p,
         &ctx.base_part,
         p.attr_qualified(ns::W14, "paraId").map(str::to_string),
         ppr.map(native_element),

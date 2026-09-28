@@ -1342,6 +1342,20 @@ fn rewrite_paragraph_group(
         {
             return Err(ConvertError::Unsupported("new DOCX paraId is already in use".into()));
         }
+        // A self-closing <w:p/> is a paragraph too: the reader numbers it, so the writer must.
+        if matches!(&event, Event::Empty(start) if start.local_name().as_ref() == b"p") {
+            let index = paragraph.map_or(0, |value: u32| value + 1);
+            paragraph = Some(index);
+            if index == template_index {
+                return Err(ConvertError::Unsupported(
+                    "the DOCX template paragraph is empty, so there is nothing to repeat".into(),
+                ));
+            }
+            if removals.contains(&index) {
+                removed += 1;
+                continue;
+            }
+        }
         if matches!(&event, Event::Start(start) if start.local_name().as_ref() == b"p") {
             let index = paragraph.map_or(0, |value: u32| value + 1);
             paragraph = Some(index);
@@ -1914,6 +1928,15 @@ fn insert_cloned_paragraph(
         let event = reader
             .read_event()
             .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        // A self-closing <w:p/> is a paragraph too: the reader numbers it, so the writer must.
+        if let Event::Empty(start) = &event
+            && start.local_name().as_ref() == b"p"
+        {
+            paragraph = Some(paragraph.map_or(0, |value: u32| value + 1));
+            if paragraph == Some(target) {
+                return Err(ConvertError::Unsupported("the DOCX paragraph is empty, so there is no paragraph to copy".into()));
+            }
+        }
         if let Event::Start(start) = &event
             && start.local_name().as_ref() == b"p"
         {
@@ -2061,6 +2084,16 @@ fn remove_paragraph(bytes: &[u8], target: u32, part: &str) -> Result<Vec<u8>, Co
         let event = reader
             .read_event()
             .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        // A self-closing <w:p/> is a paragraph too: the reader numbers it, so the writer must.
+        if let Event::Empty(start) = &event
+            && start.local_name().as_ref() == b"p"
+        {
+            paragraph = Some(paragraph.map_or(0, |value: u32| value + 1));
+            if paragraph == Some(target) {
+                found = true;
+                continue;
+            }
+        }
         if let Event::Start(start) = &event
             && start.local_name().as_ref() == b"p"
         {
@@ -2119,6 +2152,11 @@ fn rewrite_paragraph_level(
                     paragraph_depth = 1;
                 }
                 Event::Start(start.into_owned())
+            }
+            // A self-closing <w:p/> is a paragraph too: the reader numbers it, so the writer must.
+            Event::Empty(start) if start.local_name().as_ref() == b"p" => {
+                paragraph = Some(paragraph.map_or(0, |value: u32| value + 1));
+                Event::Empty(start.into_owned())
             }
             Event::Start(start) if paragraph_depth > 0 => {
                 paragraph_depth += 1;
@@ -2182,6 +2220,15 @@ fn rewrite_marked_paragraph(
         let event = reader
             .read_event()
             .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        // A self-closing <w:p/> is a paragraph too: the reader numbers it, so the writer must.
+        if let Event::Empty(start) = &event
+            && start.local_name().as_ref() == b"p"
+        {
+            paragraph = Some(paragraph.map_or(0, |value: u32| value + 1));
+            if paragraph == Some(target) {
+                return Err(ConvertError::Unsupported("the DOCX paragraph is empty, so it has no text to mark".into()));
+            }
+        }
         if let Event::Start(start) = &event
             && start.local_name().as_ref() == b"p"
         {
@@ -2251,6 +2298,15 @@ fn rewrite_tracked_paragraph(
         let event = reader
             .read_event()
             .map_err(|e| ConvertError::malformed_part(part, format!("invalid XML: {e}")))?;
+        // A self-closing <w:p/> is a paragraph too: the reader numbers it, so the writer must.
+        if let Event::Empty(start) = &event
+            && start.local_name().as_ref() == b"p"
+        {
+            paragraph = Some(paragraph.map_or(0, |value: u32| value + 1));
+            if paragraph == Some(target) {
+                return Err(ConvertError::Unsupported("the DOCX paragraph is empty, so it has no text to track".into()));
+            }
+        }
         if let Event::Start(start) = &event
             && start.local_name().as_ref() == b"p"
         {
@@ -3322,6 +3378,11 @@ fn inspect_target_run(
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                // A self-closing <w:p/> is a paragraph too: the reader numbers it, so the writer must.
+                b"p" => {
+                    paragraph = Some(paragraph.map_or(0, |n: u32| n + 1));
+                    run = None;
+                }
                 b"tab" | b"ptab" | b"br" | b"cr" | b"fldChar" | b"drawing" | b"pict"
                 | b"object"
                     if in_target =>
@@ -3377,6 +3438,11 @@ fn rewrite_target_run(
                 b"t" if in_target_run => in_target_text = true,
                 _ => {}
             },
+            // A self-closing <w:p/> is a paragraph too: the reader numbers it, so the writer must.
+            Event::Empty(e) if e.local_name().as_ref() == b"p" => {
+                paragraph = Some(paragraph.map_or(0, |n: u32| n + 1));
+                run = None;
+            }
             Event::End(e) => match e.local_name().as_ref() {
                 b"t" => in_target_text = false,
                 b"r" => in_target_run = false,
@@ -3780,6 +3846,126 @@ mod tests {
         let small = measure(1_000).max(1e-6);
         let large = measure(4_000);
         assert!(large / small < 6.0, "4x the real paragraphs took {:.2}x", large / small);
+    }
+
+    /// The reader numbers a self-closing `<w:p/>` as a paragraph, so every locator after one
+    /// must reach the same run when written. Word writes `<w:p/>` after tables.
+    fn run_texts(bytes: &[u8]) -> Vec<String> {
+        to_document_with_source(bytes, Format::Docx)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .filter(|node| node.locator.kind == SourceNodeKind::Run)
+            .filter_map(|node| node.text)
+            .collect()
+    }
+
+    #[test]
+    fn run_replacement_after_a_self_closing_paragraph_edits_the_run_it_read() {
+        let bytes = document(
+            "<w:p><w:r><w:t>Before</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>First</w:t></w:r><w:r><w:t>Second</w:t></w:r></w:p>",
+        );
+        let parsed = to_document_with_source(&bytes, Format::Docx).unwrap();
+        let second = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Run && node.text.as_deref() == Some("Second"))
+            .unwrap();
+        let output = crate::docx_replace_run_text(&bytes, &second.locator, "Replaced").unwrap();
+        assert_eq!(run_texts(&output), ["Before", "First", "Replaced"]);
+    }
+
+    #[test]
+    fn paragraph_removal_after_a_self_closing_paragraph_removes_the_paragraph_it_read() {
+        let bytes = document(
+            "<w:p><w:r><w:t>Keep</w:t></w:r></w:p><w:p/><w:p><w:r><w:t>Remove</w:t></w:r></w:p><w:p><w:r><w:t>Also keep</w:t></w:r></w:p>",
+        );
+        let parsed = to_document_with_source(&bytes, Format::Docx).unwrap();
+        let removed = parsed
+            .source
+            .nodes
+            .iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Paragraph && node.text.as_deref() == Some("Remove"))
+            .unwrap();
+        let output = crate::docx_delete_paragraph(&bytes, &removed.locator).unwrap();
+        assert_eq!(run_texts(&output), ["Keep", "Also keep"]);
+    }
+
+    #[test]
+    fn run_replacement_after_a_merged_table_cell_edits_the_run_it_read() {
+        // The second row's first cell continues the vertical merge: the reader does not read its
+        // paragraph, and reads merged content out of document order. Locators still number
+        // paragraphs in document order, the way the writer counts them.
+        let bytes = document(concat!(
+            "<w:tbl><w:tr><w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr><w:p><w:r><w:t>Merged</w:t></w:r></w:p></w:tc>",
+            "<w:tc><w:p><w:r><w:t>Top right</w:t></w:r></w:p></w:tc></w:tr>",
+            "<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>Bottom right</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+            "<w:p><w:r><w:t>First</w:t></w:r><w:r><w:t>Second</w:t></w:r></w:p>",
+        ));
+        let parsed = to_document_with_source(&bytes, Format::Docx).unwrap();
+        for text in ["Bottom right", "Second"] {
+            let run = parsed
+                .source
+                .nodes
+                .iter()
+                .find(|node| node.locator.kind == SourceNodeKind::Run && node.text.as_deref() == Some(text))
+                .unwrap();
+            let output = crate::docx_replace_run_text(&bytes, &run.locator, "Replaced").unwrap();
+            let texts = run_texts(&output);
+            assert!(texts.contains(&"Replaced".to_string()) && !texts.contains(&text.to_string()), "{text}: {texts:?}");
+            assert_eq!(texts.len(), 5, "{text}: {texts:?}");
+        }
+    }
+
+    fn empty_paragraph_document(count: usize) -> Vec<u8> {
+        let mut body = String::new();
+        for index in 0..count {
+            body.push_str(&format!("<w:p/><w:p><w:r><w:t>run {index}</w:t></w:r><w:r><w:t>tail {index}</w:t></w:r></w:p>"));
+        }
+        document(&body)
+    }
+
+    fn last_tail_locator(bytes: &[u8], count: usize) -> crate::model::SourceLocator {
+        let tail = format!("tail {}", count - 1);
+        to_document_with_source(bytes, Format::Docx)
+            .unwrap()
+            .source
+            .nodes
+            .into_iter()
+            .find(|node| node.locator.kind == SourceNodeKind::Run && node.text.as_deref() == Some(tail.as_str()))
+            .unwrap()
+            .locator
+    }
+
+    #[test]
+    fn run_replacement_after_many_self_closing_paragraphs_stays_within_seconds() {
+        let bytes = empty_paragraph_document(5_000);
+        let locator = last_tail_locator(&bytes, 5_000);
+        let elapsed = within_bounded_time(
+            std::time::Duration::from_secs(20),
+            "a run replacement after 5,000 self-closing paragraphs",
+            move || {
+                let output = crate::docx_replace_run_text(&bytes, &locator, "replaced").unwrap();
+                assert_eq!(run_texts(&output).last().map(String::as_str), Some("replaced"));
+            },
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn run_replacement_cost_grows_linearly_with_self_closing_paragraphs() {
+        let measure = |count: usize| {
+            let bytes = empty_paragraph_document(count);
+            let locator = last_tail_locator(&bytes, count);
+            let started = std::time::Instant::now();
+            crate::docx_replace_run_text(&bytes, &locator, "replaced").unwrap();
+            started.elapsed().as_secs_f64()
+        };
+        let small = measure(1_000).max(1e-6);
+        let large = measure(4_000);
+        assert!(large / small < 6.0, "4x the paragraphs took {:.2}x", large / small);
     }
 
     #[test]
